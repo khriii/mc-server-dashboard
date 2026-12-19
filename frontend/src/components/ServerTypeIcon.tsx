@@ -1,4 +1,4 @@
-import {Anvil, Box, Layers, ScrollText} from 'lucide-react';
+import {Anvil, Box, Flame, Layers, ScrollText} from 'lucide-react';
 import type {ServerStatus, ServerType} from '../types';
 
 interface ServerTypeIconProps {
@@ -13,6 +13,7 @@ const STYLE_MAP: Record<ServerType, {bg: string; fg: string; ring: string}> = {
   VANILLA: {bg: 'bg-[#3b3322]', fg: 'text-[#fde047]', ring: 'border-[#574a2f]'},
   FABRIC: {bg: 'bg-[#3a342c]', fg: 'text-[#e5d4b8]', ring: 'border-[#544a3d]'},
   FORGE: {bg: 'bg-[#2b2e44]', fg: 'text-[#a5b4fc]', ring: 'border-[#3e4363]'},
+  NEOFORGE: {bg: 'bg-[#3d2922]', fg: 'text-[#fdba74]', ring: 'border-[#5e3c30]'},
 };
 
 export function ServerTypeIcon({type, status, size = 'md', showDot = false}: ServerTypeIconProps) {
@@ -29,7 +30,15 @@ export function ServerTypeIcon({type, status, size = 'md', showDot = false}: Ser
           : null;
 
   const Icon =
-    type === 'PAPER' ? ScrollText : type === 'VANILLA' ? Box : type === 'FABRIC' ? Layers : Anvil;
+    type === 'PAPER'
+      ? ScrollText
+      : type === 'VANILLA'
+        ? Box
+        : type === 'FABRIC'
+          ? Layers
+          : type === 'NEOFORGE'
+            ? Flame
+            : Anvil;
 
   return (
     <span className={`relative inline-flex shrink-0 items-center justify-center rounded-full border ${dims} ${styles.bg} ${styles.fg} ${styles.ring}`}>
@@ -54,5 +63,7 @@ export function formatServerTypeLabel(type: ServerType): string {
       return 'Fabric';
     case 'FORGE':
       return 'Forge';
+    case 'NEOFORGE':
+      return 'NeoForge';
   }
 }

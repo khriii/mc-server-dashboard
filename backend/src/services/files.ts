@@ -188,8 +188,7 @@ export function inspectModpackZip(zipPath: string): Omit<ModpackMetadata, 'extra
       if (lower.includes('fabric')) {
         detectedType = 'FABRIC';
       } else if (lower.includes('neoforge')) {
-        detectedType = null;
-        warning = 'NeoForge modpack detected. NeoForge is not directly supported by Paper/Vanilla/Fabric/Forge — do not launch it as Forge.';
+        detectedType = 'NEOFORGE';
       } else if (lower.includes('forge')) {
         detectedType = 'FORGE';
       }

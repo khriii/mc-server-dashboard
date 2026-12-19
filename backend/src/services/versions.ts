@@ -5,16 +5,28 @@ const USER_AGENT = 'McServerDashboard/1.0 (+https://github.com/mcserverdashboard
 const STABLE_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
 const FORGE_PROMOS_URL = 'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json';
 const PAPER_V3_URL = 'https://fill.papermc.io/v3/projects/paper/versions';
+const NEOFORGE_MAVEN_URL = 'https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge';
+const NEOFORGE_LEGACY_MAVEN_URL = 'https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/forge';
+
+const TYPE_DISPLAY_LABELS: Record<ServerType, string> = {
+  PAPER: 'Paper',
+  VANILLA: 'Vanilla',
+  FABRIC: 'Fabric',
+  FORGE: 'Forge',
+  NEOFORGE: 'NeoForge',
+};
 
 const STATIC_FALLBACK: Record<ServerType, string[]> = {
   PAPER: ['1.21.11', '1.21.4', '1.21.3', '1.21.1', '1.20.6', '1.20.4', '1.20.2', '1.20.1', '1.19.4', '1.19.2', '1.18.2', '1.17.1', '1.16.5', '1.12.2'],
   VANILLA: ['1.21.11', '1.21.4', '1.21.3', '1.21.1', '1.20.6', '1.20.4', '1.20.1', '1.19.4', '1.19.2', '1.18.2', '1.17.1', '1.16.5', '1.12.2', '1.7.10'],
   FABRIC: ['1.21.11', '1.21.4', '1.21.3', '1.21.1', '1.20.6', '1.20.4', '1.20.1', '1.19.4', '1.19.2', '1.18.2', '1.17.1', '1.16.5'],
   FORGE: ['1.21.11', '1.21.4', '1.21.1', '1.20.6', '1.20.4', '1.20.1', '1.19.4', '1.19.2', '1.18.2', '1.17.1', '1.16.5', '1.12.2', '1.7.10'],
+  NEOFORGE: ['1.21.11', '1.21.8', '1.21.5', '1.21.4', '1.21.3', '1.21.1', '1.21', '1.20.6', '1.20.4', '1.20.2', '1.20.1'],
 };
 
 const cache = new Map<ServerType, {versions: VersionOption[]; fetchedAt: number; source: 'live' | 'fallback'}>();
 let forgePromosCache: {promos: Record<string, string>; fetchedAt: number} | null = null;
+let neoForgeMapCache: {versionsByMc: Map<string, {stable: string | null; latest: string}>; fetchedAt: number} | null = null;
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const MAX_VERSION_OPTIONS = 100;
 
@@ -48,7 +60,7 @@ function formatOptions(
     .sort(compareMcVersions)
     .slice(0, MAX_VERSION_OPTIONS);
 
-  const labelType = type.charAt(0) + type.slice(1).toLowerCase();
+  const labelType = TYPE_DISPLAY_LABELS[type];
   return unique.map((v, idx) => {
     const java = javaHints?.has(v) ? javaFromMinimum(javaHints.get(v), v) : detectJavaRuntime(v);
     return {
@@ -112,6 +124,90 @@ export async function resolveForgeVersion(mcVersion: string): Promise<string | n
   return null;
 }
 
+function neoForgeArtifactToMcVersion(artifactVersion: string): string | null {
+  if (artifactVersion.startsWith('0.')) return null; // skip April Fools snapshots
+  const parts = artifactVersion.split('.');
+  if (parts.length < 3) return null;
+  const major = Number.parseInt(parts[0], 10);
+  const minor = Number.parseInt(parts[1], 10);
+  const patch = Number.parseInt(parts[2], 10);
+  if (!Number.isInteger(major) || !Number.isInteger(minor) || !Number.isInteger(patch)) {
+    return null;
+  }
+  // MC 26.x+ NeoForge format: <mcMajor>.<mcMinor>.<mcPatch>.<build>
+  if (major >= 26) {
+    return patch === 0 ? `${major}.${minor}` : `${major}.${minor}.${patch}`;
+  }
+  // MC 1.20.2 - 1.21.x NeoForge format: <mcMinor>.<mcPatch>.<build>
+  if (major >= 20 && major < 26) {
+    return minor === 0 ? `1.${major}` : `1.${major}.${minor}`;
+  }
+  return null;
+}
+
+async function loadNeoForgeMap(): Promise<Map<string, {stable: string | null; latest: string}> | null> {
+  if (neoForgeMapCache && Date.now() - neoForgeMapCache.fetchedAt < CACHE_TTL_MS) {
+    return neoForgeMapCache.versionsByMc;
+  }
+
+  try {
+    const [modernRes, legacyRes] = await Promise.allSettled([
+      fetchJsonWithTimeout(NEOFORGE_MAVEN_URL),
+      fetchJsonWithTimeout(NEOFORGE_LEGACY_MAVEN_URL),
+    ]);
+
+    const versionsByMc = new Map<string, {stable: string | null; latest: string}>();
+
+    if (legacyRes.status === 'fulfilled') {
+      const legacy = legacyRes.value as {versions?: string[]};
+      if (Array.isArray(legacy.versions)) {
+        const mc1201Builds = legacy.versions.filter((v) => v.startsWith('1.20.1-'));
+        const latestLegacy = mc1201Builds[mc1201Builds.length - 1];
+        if (latestLegacy) {
+          const build = latestLegacy.replace(/^1\.20\.1-/, '');
+          versionsByMc.set('1.20.1', {stable: build, latest: build});
+        }
+      }
+    }
+
+    if (modernRes.status === 'fulfilled') {
+      const modern = modernRes.value as {versions?: string[]};
+      if (Array.isArray(modern.versions)) {
+        for (const v of modern.versions) {
+          const mc = neoForgeArtifactToMcVersion(v);
+          if (!mc || !STABLE_VERSION_RE.test(mc)) continue;
+          const isStable = !v.includes('-beta') && !v.includes('-alpha');
+          const entry = versionsByMc.get(mc) ?? {stable: null, latest: v};
+          entry.latest = v;
+          if (isStable) entry.stable = v;
+          versionsByMc.set(mc, entry);
+        }
+      }
+    }
+
+    if (versionsByMc.size > 0) {
+      neoForgeMapCache = {versionsByMc, fetchedAt: Date.now()};
+      return versionsByMc;
+    }
+  } catch {
+    // caller handles null
+  }
+  return neoForgeMapCache?.versionsByMc ?? null;
+}
+
+/**
+ * Resolves the exact NeoForge Maven build version for a given Minecraft version.
+ * Prefers the latest stable (non-beta) release and falls back to the latest beta
+ * when no stable release exists yet (e.g. 26.4.1, 26.4, 1.21.9, 1.20.5).
+ */
+export async function resolveNeoForgeVersion(mcVersion: string): Promise<string | null> {
+  const map = await loadNeoForgeMap();
+  if (!map) return null;
+  const entry = map.get(mcVersion);
+  if (!entry) return null;
+  return entry.stable || entry.latest || null;
+}
+
 interface PaperV3VersionEntry {
   version?: {
     id?: string;
@@ -169,6 +265,11 @@ export async function getMinecraftVersions(type: ServerType): Promise<{versions:
           if (STABLE_VERSION_RE.test(mc)) mcSet.add(mc);
         }
         list = Array.from(mcSet);
+      }
+    } else if (type === 'NEOFORGE') {
+      const map = await loadNeoForgeMap();
+      if (map) {
+        list = Array.from(map.keys());
       }
     }
   } catch {

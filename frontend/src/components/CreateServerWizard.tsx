@@ -18,6 +18,7 @@ import {useEffect, useRef, useState, type ChangeEvent} from 'react';
 import {formatMb} from '../i18n';
 import {apiRequest, ApiError} from '../lib/api';
 import type {HostResources, PortCheckResult, ServerSummary, ServerType, VersionOption} from '../types';
+import {formatServerTypeLabel} from './ServerTypeIcon';
 import {useToast} from './ToastProvider';
 
 interface CreateServerWizardProps {
@@ -32,6 +33,7 @@ const SOFTWARE_OPTIONS: Array<{id: ServerType; title: string; subtitle: string; 
   {id: 'VANILLA', title: 'Vanilla', subtitle: 'Official Mojang release'},
   {id: 'FABRIC', title: 'Fabric', subtitle: 'Lightweight modded loader'},
   {id: 'FORGE', title: 'Forge', subtitle: 'Classic heavy modpacks'},
+  {id: 'NEOFORGE', title: 'NeoForge', subtitle: 'Modern Forge successor'},
 ];
 
 interface ModpackState {
@@ -678,7 +680,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
                   <div>
                     <div className="text-xs text-slate-400">Software & Version</div>
                     <div className="mt-0.5 text-sm font-medium text-white">
-                      {type.charAt(0) + type.slice(1).toLowerCase()} {version}
+                      {formatServerTypeLabel(type)} {version}
                     </div>
                   </div>
                   <div>

@@ -1,4 +1,4 @@
-export type ServerType = 'PAPER' | 'VANILLA' | 'FABRIC' | 'FORGE';
+export type ServerType = 'PAPER' | 'VANILLA' | 'FABRIC' | 'FORGE' | 'NEOFORGE';
 export type ServerStatus = 'online' | 'starting' | 'stopping' | 'offline' | 'error';
 export type UserRole = 'admin' | 'user';
 

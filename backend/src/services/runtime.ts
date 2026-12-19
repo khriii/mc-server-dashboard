@@ -3,13 +3,14 @@ import fs from 'fs';
 import net from 'net';
 import os from 'os';
 import path from 'path';
+import {PassThrough} from 'stream';
 import Docker from 'dockerode';
 import {config} from '../config.js';
 import type {HostResources, LogLine, ServerMetrics, ServerRecord, ServerStatus} from '../types.js';
 import {DEFAULT_SERVER_PROPERTIES, parseProperties, updateProperties} from '../utils/properties.js';
 import {detectJavaRuntime, getItzgImage} from '../utils/security.js';
 import {calculateDirectorySizeBytes} from './files.js';
-import {resolveForgeVersion} from './versions.js';
+import {resolveForgeVersion, resolveNeoForgeVersion} from './versions.js';
 
 export interface LogStreamHandle {
   stop: () => void;
@@ -55,15 +56,21 @@ function formatTimeNow(): string {
   return now.toTimeString().slice(0, 8);
 }
 
+const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
+
+function stripAnsi(input: string): string {
+  return input.replace(ANSI_RE, '');
+}
+
 function parseLogLine(raw: string, seq: number): LogLine {
-  const cleaned = raw.replace(/\r/g, '').trimEnd();
+  const cleaned = stripAnsi(raw).replace(/\r/g, '').trimEnd();
   const timeMatch = cleaned.match(/\[(\d{2}:\d{2}:\d{2})\]/);
   const timestamp = timeMatch ? timeMatch[1] : formatTimeNow();
   let level: LogLine['level'] = 'INFO';
   if (/ERROR|FATAL|Exception|SEVERE/i.test(cleaned)) level = 'ERROR';
   else if (/WARN|WARNING/i.test(cleaned)) level = 'WARN';
   else if (/Async Chat Thread|<[^>]+>/i.test(cleaned)) level = 'CHAT';
-  else if (/^\[McServerDashboard\]/i.test(cleaned)) level = 'SYSTEM';
+  else if (/^\[McServerDashboard\]|^\[RCON\]/i.test(cleaned)) level = 'SYSTEM';
   return {
     id: `${Date.now()}-${seq}-${Math.random().toString(36).slice(2, 6)}`,
     timestamp,
@@ -279,6 +286,15 @@ export class DockerRuntime implements ContainerRuntime {
         env.push('FORGE_VERSION=LATEST');
         this.emitSystemLog(server.id, `[McServerDashboard] Forge promotions unavailable; falling back to FORGE_VERSION=LATEST for Minecraft ${server.version}.`);
       }
+    } else if (server.type === 'NEOFORGE') {
+      const neoForgeVersion = await resolveNeoForgeVersion(server.version);
+      if (neoForgeVersion) {
+        env.push(`NEOFORGE_VERSION=${neoForgeVersion}`);
+        this.emitSystemLog(server.id, `[McServerDashboard] Resolved NeoForge build ${neoForgeVersion} for Minecraft ${server.version}.`);
+      } else {
+        env.push('NEOFORGE_VERSION=latest');
+        this.emitSystemLog(server.id, `[McServerDashboard] NeoForge Maven unavailable; falling back to NEOFORGE_VERSION=latest for Minecraft ${server.version}.`);
+      }
     }
 
     const hostBindDir = path.posix.join(config.hostDataDir.replace(/\\/g, '/'), server.id);
@@ -439,31 +455,66 @@ export class DockerRuntime implements ContainerRuntime {
     }
     const inspect = await container.inspect().catch(() => null);
     if (!inspect?.State?.Running) {
+      this.playerCache.delete(server.id);
+      this.emitter.emit('status', server.id, 'offline');
       if (silent) return '';
       throw new Error('Server container is not running.');
     }
+
+    // Intercept stop command so Docker marks the container intentionally stopped
+    // (prevents RestartPolicy 'unless-stopped' from auto-restarting it and keeps UI status accurate).
+    if (!silent && /^stop$/i.test(command.trim())) {
+      this.emitSystemLog(server.id, `[McServerDashboard] > /${command}`);
+      void this.stopServer(server).catch((err) => {
+        this.emitSystemLog(server.id, `[McServerDashboard] Stop error: ${(err as Error).message}`);
+      });
+      return 'Stopping server gracefully...';
+    }
+
+    if (!silent) {
+      this.emitSystemLog(server.id, `[McServerDashboard] > /${command}`);
+    }
+
     const exec = await container.exec({
       Cmd: ['rcon-cli', '--host', '127.0.0.1', '--port', '25575', '--password', server.rconPassword, command],
       AttachStdout: true,
       AttachStderr: true,
     });
-    const stream = await exec.start({hijack: true, stdin: false});
-    const rawBuf = await new Promise<Buffer>((resolve) => {
-      const chunks: Buffer[] = [];
-      const timer = setTimeout(() => resolve(Buffer.concat(chunks)), 4000);
-      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-      stream.on('end', () => {
+    const stream = await exec.start({hijack: false, stdin: false});
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
+    stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
+    this.docker.modem.demuxStream(stream, stdout, stderr);
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
-        resolve(Buffer.concat(chunks));
-      });
-      stream.on('error', () => {
-        clearTimeout(timer);
-        resolve(Buffer.concat(chunks));
-      });
+        resolve();
+      };
+      const timer = setTimeout(finish, 4500);
+      stream.on('end', finish);
+      stream.on('close', finish);
+      stream.on('error', finish);
     });
-    const clean = this.stripDockerHeaders(rawBuf).replace(/\r/g, '').trim();
-    if (!silent && !this.stoppingServers.has(server.id) && clean) {
-      this.emitSystemLog(server.id, `[RCON] ${clean}`);
+
+    const outText = stripAnsi(Buffer.concat(outChunks).toString('utf8')).replace(/\r/g, '').trim();
+    const errText = stripAnsi(Buffer.concat(errChunks).toString('utf8')).replace(/\r/g, '').trim();
+    const clean = outText || errText;
+
+    if (!silent && !this.stoppingServers.has(server.id)) {
+      if (clean) {
+        for (const line of clean.split('\n')) {
+          if (line.trim()) {
+            this.emitSystemLog(server.id, `[RCON] ${line.trimEnd()}`);
+          }
+        }
+      }
     }
     return clean;
   }
@@ -625,6 +676,22 @@ export class DockerRuntime implements ContainerRuntime {
             }
           }
         });
+        const syncStoppedStatus = async () => {
+          if (closed) return;
+          const c = await this.getContainer(server).catch(() => null);
+          if (!c) {
+            this.playerCache.delete(server.id);
+            this.emitter.emit('status', server.id, 'offline');
+            return;
+          }
+          const info = await c.inspect().catch(() => null);
+          if (!info?.State?.Running) {
+            this.playerCache.delete(server.id);
+            this.emitter.emit('status', server.id, 'offline');
+          }
+        };
+        stream.on('end', () => void syncStoppedStatus());
+        stream.on('close', () => void syncStoppedStatus());
       })
       .catch(() => {
         // container stopped or unavailable
@@ -767,7 +834,7 @@ export class DemoRuntime implements ContainerRuntime {
     fs.mkdirSync(path.join(server.dataDir, 'logs'), {recursive: true});
     if (server.type === 'PAPER') {
       fs.mkdirSync(path.join(server.dataDir, 'plugins'), {recursive: true});
-    } else if (server.type === 'FABRIC' || server.type === 'FORGE') {
+    } else if (server.type === 'FABRIC' || server.type === 'FORGE' || server.type === 'NEOFORGE') {
       fs.mkdirSync(path.join(server.dataDir, 'mods'), {recursive: true});
     }
     const propsPath = path.join(server.dataDir, 'server.properties');

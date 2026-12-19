@@ -102,10 +102,37 @@ export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
     setHistoryIdx(-1);
 
     try {
-      await apiRequest(`/api/servers/${server.id}/command`, {
+      const res = await apiRequest<{ok: boolean; output?: string}>(`/api/servers/${server.id}/command`, {
         method: 'POST',
         body: JSON.stringify({command: trimmed}),
       });
+      if (!socket?.connected) {
+        const now = new Date().toTimeString().slice(0, 8);
+        const cmdClean = trimmed.replace(/^\/+/, '');
+        const additions: LogLine[] = [
+          {
+            id: `local-${Date.now()}-cmd`,
+            timestamp: now,
+            level: 'SYSTEM',
+            message: `[McServerDashboard] > /${cmdClean}`,
+            raw: `[McServerDashboard] > /${cmdClean}`,
+          },
+        ];
+        if (res.output) {
+          for (const [idx, line] of res.output.split('\n').entries()) {
+            if (line.trim()) {
+              additions.push({
+                id: `local-${Date.now()}-out-${idx}`,
+                timestamp: now,
+                level: 'SYSTEM',
+                message: `[RCON] ${line.trimEnd()}`,
+                raw: `[RCON] ${line.trimEnd()}`,
+              });
+            }
+          }
+        }
+        setLogs((prev) => [...prev, ...additions].slice(-500));
+      }
       setCommand('');
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Command failed', 'error');

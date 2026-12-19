@@ -419,7 +419,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   router.post('/servers', requireAdmin, async (req, res) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(48),
-      type: z.enum(['PAPER', 'VANILLA', 'FABRIC', 'FORGE']),
+      type: z.enum(['PAPER', 'VANILLA', 'FABRIC', 'FORGE', 'NEOFORGE']),
       version: z.string().trim().min(1).max(32).regex(/^[a-zA-Z0-9._-]+$/),
       motd: z.string().trim().max(120).default('A Minecraft Server managed by McServerDashboard'),
       memoryMb: z.number().int().min(1024),

@@ -186,7 +186,7 @@ export function detectJavaRuntime(version: string): {javaTag: string; javaLabel:
 
 export function parseServerType(raw?: string): ServerType {
   const upper = (raw || 'PAPER').toUpperCase();
-  if (upper === 'VANILLA' || upper === 'FABRIC' || upper === 'FORGE' || upper === 'PAPER') {
+  if (upper === 'VANILLA' || upper === 'FABRIC' || upper === 'FORGE' || upper === 'NEOFORGE' || upper === 'PAPER') {
     return upper;
   }
   return 'PAPER';
