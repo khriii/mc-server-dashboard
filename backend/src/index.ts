@@ -1,5 +1,6 @@
 import http from 'http';
 import path from 'path';
+import {fileURLToPath} from 'url';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import {Server as SocketIOServer} from 'socket.io';
@@ -188,5 +189,16 @@ export async function startServer(): Promise<void> {
   httpServer.listen(config.port, '0.0.0.0', () => {
     const modeLabel = runtime.isDemo ? 'DEMO_MODE=true (simulated containers)' : `Docker (${config.dockerSocket})`;
     console.log(`[McServerDashboard] Listening on http://0.0.0.0:${config.port} | Backend: ${modeLabel}`);
+  });
+}
+
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectEntry) {
+  startServer().catch((err) => {
+    console.error('[McServerDashboard] Failed to start server:', err);
+    process.exit(1);
   });
 }
