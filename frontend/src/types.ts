@@ -53,6 +53,9 @@ export interface HostResources {
   dockerConnected: boolean;
   dockerError: string | null;
   demoMode: boolean;
+  dockerOs: string | null;
+  isWsl: boolean;
+  hostSpecsSource: 'docker-info' | 'os' | 'demo';
   cpuCoresTotal: number;
   memoryTotalMb: number;
   memoryAllocatedMb: number;
@@ -109,6 +112,10 @@ export interface SftpCredentials {
   username: string;
   password: string;
   command: string;
+  remotePath: string;
+  containerRunning: boolean;
+  usersSynced: boolean;
+  demoMode: boolean;
 }
 
 export interface BackupRecord {
@@ -117,4 +124,15 @@ export interface BackupRecord {
   filename: string;
   sizeBytes: number;
   createdAt: string;
+}
+
+export interface BackupSettings {
+  serverId: string;
+  enabled: boolean;
+  intervalHours: number;
+  maxBackups: number;
+  excludeLogs: boolean;
+  saveBeforeBackup: boolean;
+  lastBackupAt: string | null;
+  updatedAt: string;
 }

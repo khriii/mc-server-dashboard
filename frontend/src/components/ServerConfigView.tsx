@@ -46,6 +46,7 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
   const maxRam = Math.max(2048, host?.memoryTotalMb ?? 8192);
   const maxCpu = Math.max(1, host?.cpuCoresTotal ?? 4);
   const [memoryMb, setMemoryMb] = useState(2048);
+  const [memoryInput, setMemoryInput] = useState('2048');
   const [cpuCores, setCpuCores] = useState(2);
   const [port, setPort] = useState('25565');
   const [restartPolicy, setRestartPolicy] = useState<'unless-stopped' | 'no'>('unless-stopped');
@@ -56,6 +57,7 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
   useEffect(() => {
     if (!server) return;
     setMemoryMb(server.memoryMb);
+    setMemoryInput(String(server.memoryMb));
     setCpuCores(server.cpuCores);
     setPort(String(server.port));
     setRestartPolicy(server.restartPolicy);
@@ -137,6 +139,11 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
 
   async function handleApplyResources() {
     if (!server) return;
+    const parsedRam = Number.parseInt(memoryInput, 10);
+    if (!Number.isInteger(parsedRam) || parsedRam < 1024 || parsedRam > maxRam) {
+      notify(`RAM must be between 1024 MB and ${maxRam} MB`, 'error');
+      return;
+    }
     const parsedPort = Number.parseInt(port, 10);
     if (parsedPort !== server.port && portCheck && !portCheck.available) {
       notify(portCheck.reason || `Port ${parsedPort} is occupied`, 'error');
@@ -147,12 +154,14 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
       const res = await apiRequest<{server: ServerSummary; warning: string | null}>(`/api/servers/${server.id}/resources`, {
         method: 'PATCH',
         body: JSON.stringify({
-          memoryMb,
+          memoryMb: parsedRam,
           cpuCores,
           port: parsedPort,
           restartPolicy,
         }),
       });
+      setMemoryMb(parsedRam);
+      setMemoryInput(String(parsedRam));
       onServerUpdated(res.server);
       notify(res.warning ? `Container updated (${res.warning})` : 'Container resources updated and data preserved', res.warning ? 'warning' : 'success');
       setPortCheck(null);
@@ -326,21 +335,60 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <div>
-            <div className="mb-2 flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <label htmlFor="res-ram-mb" className="inline-flex items-center gap-1.5 font-medium text-slate-300">
                 <HardDrive size={14} className="text-slate-400" /> Memory Limit
-              </span>
-              <span className="font-mono font-semibold text-[#60a5fa] tabular-nums">
-                {memoryMb} MB ({(memoryMb / 1024).toFixed(1)} GB)
-              </span>
+              </label>
+              <div className="flex items-center gap-2">
+                <div className="flex items-center overflow-hidden rounded-lg border border-[#2c313c] bg-[#14171e] focus-within:border-[#3b82f6]">
+                  <input
+                    id="res-ram-mb"
+                    type="number"
+                    min={1024}
+                    max={maxRam}
+                    step={256}
+                    value={memoryInput}
+                    onChange={(e) => {
+                      const rawVal = e.target.value;
+                      setMemoryInput(rawVal);
+                      const parsed = Number.parseInt(rawVal, 10);
+                      if (Number.isInteger(parsed) && parsed > 0) {
+                        setMemoryMb(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Number.parseInt(memoryInput, 10);
+                      if (!Number.isInteger(parsed) || parsed < 1024) {
+                        setMemoryMb(1024);
+                        setMemoryInput('1024');
+                      } else if (parsed > maxRam) {
+                        setMemoryMb(maxRam);
+                        setMemoryInput(String(maxRam));
+                      } else {
+                        setMemoryMb(parsed);
+                        setMemoryInput(String(parsed));
+                      }
+                    }}
+                    className="w-24 bg-transparent px-2.5 py-1 text-right font-mono text-xs font-semibold text-[#60a5fa] tabular-nums focus:outline-none"
+                  />
+                  <span className="border-l border-[#2c313c] px-2 py-1 font-mono text-[11px] text-slate-400">MB</span>
+                </div>
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  ({(Math.max(0, memoryMb) / 1024).toFixed(1)} GB)
+                </span>
+              </div>
             </div>
             <input
               type="range"
               min={1024}
               max={maxRam}
-              step={512}
-              value={Math.min(memoryMb, maxRam)}
-              onChange={(e) => setMemoryMb(Number.parseInt(e.target.value, 10))}
+              step={256}
+              value={Math.min(Math.max(1024, memoryMb), maxRam)}
+              onChange={(e) => {
+                const next = Number.parseInt(e.target.value, 10);
+                setMemoryMb(next);
+                setMemoryInput(String(next));
+              }}
               className="mc-slider"
             />
             {willOvercommit && (
@@ -445,7 +493,7 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
             className="inline-flex items-center gap-2 rounded-lg bg-[#3b82f6] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#2563eb] disabled:opacity-50"
           >
             <RotateCw size={15} className={applyingResources ? 'animate-spin' : ''} />
-            {applyingResources ? 'Recreating Container...' : 'Apply & Recreate Container'}
+            {applyingResources ? 'Saving & Applying...' : 'Save and Apply'}
           </button>
         </div>
       </div>

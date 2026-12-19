@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import type {Request} from 'express';
 import {config} from '../config.js';
@@ -24,6 +25,13 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   } catch {
     return false;
   }
+}
+
+const DUMMY_SALT = '00000000000000000000000000000000';
+const DUMMY_HASH = crypto.scryptSync('__mcsm_timing_pad__', DUMMY_SALT, SCRYPT_KEY_LEN).toString('hex');
+
+export function verifyDummyPassword(password: string): void {
+  verifyPassword(password, `${DUMMY_SALT}:${DUMMY_HASH}`);
 }
 
 export function generateSecret(length = 20): string {
@@ -67,16 +75,65 @@ export function decryptValue(value: string): string {
   }
 }
 
+function getCanonicalBaseDir(baseDir: string): string {
+  const resolvedBase = path.resolve(baseDir);
+  try {
+    return fs.realpathSync(resolvedBase);
+  } catch {
+    return resolvedBase;
+  }
+}
+
+function assertWithinBase(candidate: string, base: string): void {
+  if (candidate !== base && !candidate.startsWith(base + path.sep)) {
+    throw new Error('Access denied: path escapes server directory');
+  }
+}
+
 /**
- * Strictly confine relative user-supplied paths within baseDir.
+ * Strictly confine relative user-supplied paths within baseDir, including
+ * resolving symlinks for existing paths or their nearest existing ancestor.
  */
 export function resolveSafePath(baseDir: string, relativePath = ''): string {
+  if (relativePath.includes('\0')) {
+    throw new Error('Access denied: invalid path');
+  }
   const resolvedBase = path.resolve(baseDir);
   const normalizedRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
   const resolvedTarget = path.resolve(resolvedBase, normalizedRel);
-  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + path.sep)) {
-    throw new Error('Access denied: path escapes server directory');
+  assertWithinBase(resolvedTarget, resolvedBase);
+
+  const canonicalBase = getCanonicalBaseDir(resolvedBase);
+  // Walk up to the nearest existing path to verify symlinks cannot escape baseDir
+  let cursor = resolvedTarget;
+  const missingSegments: string[] = [];
+  while (!fs.existsSync(cursor)) {
+    // Detect broken symlink explicitly via lstatSync
+    try {
+      const lstat = fs.lstatSync(cursor);
+      if (lstat.isSymbolicLink()) {
+        throw new Error('Access denied: symlink escapes server directory');
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    missingSegments.unshift(path.basename(cursor));
+    cursor = parent;
   }
+
+  if (fs.existsSync(cursor)) {
+    const canonicalCursor = fs.realpathSync(cursor);
+    assertWithinBase(canonicalCursor, canonicalBase);
+    const canonicalTarget = missingSegments.length > 0
+      ? path.resolve(canonicalCursor, ...missingSegments)
+      : canonicalCursor;
+    assertWithinBase(canonicalTarget, canonicalBase);
+  }
+
   return resolvedTarget;
 }
 
@@ -122,7 +179,7 @@ export function detectJavaRuntime(version: string): {javaTag: string; javaLabel:
     return {javaTag: 'java17', javaLabel: 'Java 17 (Eclipse Temurin)'};
   }
   if (major >= 2) {
-    return {javaTag: 'java21', javaLabel: 'Java 21 (Eclipse Temurin)'};
+    return {javaTag: 'java25', javaLabel: 'Java 25 (Eclipse Temurin)'};
   }
   return {javaTag: 'java8', javaLabel: 'Java 8 (OpenJDK)'};
 }
@@ -136,13 +193,40 @@ export function parseServerType(raw?: string): ServerType {
 }
 
 export function getItzgImage(javaTag: string): string {
-  const allowed = new Set(['java8', 'java17', 'java21']);
+  const allowed = new Set(['java8', 'java17', 'java21', 'java25']);
   const tag = allowed.has(javaTag) ? javaTag : 'java21';
   return `itzg/minecraft-server:${tag}`;
 }
 
+function extractExpectedHost(req: {headers: Record<string, string | string[] | undefined>}): string | null {
+  const forwarded = req.headers['x-forwarded-host'];
+  const hostHeader = (Array.isArray(forwarded) ? forwarded[0] : forwarded) ||
+    (Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host);
+  if (!hostHeader) return null;
+  const first = hostHeader.split(',')[0].trim();
+  return first || null;
+}
+
+export function isOriginAllowedForHost(
+  originHeader: string | undefined,
+  reqHeaders: Record<string, string | string[] | undefined>
+): boolean {
+  if (!originHeader || originHeader === 'null') return false;
+  const expectedHost = extractExpectedHost({headers: reqHeaders});
+  if (!expectedHost) return false;
+  try {
+    const parsed = new URL(originHeader);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return parsed.host.toLowerCase() === expectedHost.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * CSRF protection helper for cookie-authenticated state-changing requests.
+ * Requires either the custom X-Requested-With header or a strict same-host
+ * Origin / Referer header.
  */
 export function verifyRequestOrigin(req: Request): boolean {
   const requestedWith = req.headers['x-requested-with'];
@@ -150,13 +234,13 @@ export function verifyRequestOrigin(req: Request): boolean {
     return true;
   }
   const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] as string) || req.headers.host;
-  if (!origin) return true;
-  if (!host) return false;
-  try {
-    const originHost = new URL(origin).host;
-    return originHost === host.split(',')[0].trim();
-  } catch {
-    return false;
+  if (typeof origin === 'string' && origin.length > 0) {
+    return isOriginAllowedForHost(origin, req.headers);
   }
+  const referer = req.headers.referer;
+  if (typeof referer === 'string' && referer.length > 0) {
+    return isOriginAllowedForHost(referer, req.headers);
+  }
+  // Reject state-changing requests that omit Origin, Referer, and custom header
+  return false;
 }

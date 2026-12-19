@@ -138,7 +138,7 @@ export function SettingsView({currentUser, host}: SettingsViewProps) {
                 id="pw-new"
                 type="password"
                 required
-                minLength={6}
+                minLength={8}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 className="w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3.5 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none"
@@ -152,7 +152,7 @@ export function SettingsView({currentUser, host}: SettingsViewProps) {
                 id="pw-confirm"
                 type="password"
                 required
-                minLength={6}
+                minLength={8}
                 value={confirmNewPassword}
                 onChange={(e) => setConfirmNewPassword(e.target.value)}
                 className="w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3.5 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none"
@@ -185,8 +185,18 @@ export function SettingsView({currentUser, host}: SettingsViewProps) {
                 value: host?.demoMode
                   ? 'DEMO_MODE=true (Simulated)'
                   : host?.dockerConnected
-                    ? 'Docker Socket Connected'
+                    ? `Docker (${host.dockerOs || 'Connected'})`
                     : 'Docker Unreachable',
+              },
+              {
+                label: 'Usable RAM',
+                value: host
+                  ? `${host.memoryTotalMb} MB (${(host.memoryTotalMb / 1024).toFixed(1)} GB)${host.isWsl ? ' · WSL2 cap' : ''}`
+                  : '—',
+              },
+              {
+                label: 'Logical CPUs (NCPU)',
+                value: host ? `${host.cpuCoresTotal} threads` : '—',
               },
               {label: 'Public Host', value: host?.publicHost || '—'},
               {label: 'SFTP Port', value: String(host?.sftpPort ?? 2222)},
@@ -226,10 +236,10 @@ export function SettingsView({currentUser, host}: SettingsViewProps) {
             <input
               type="password"
               required
-              minLength={6}
+              minLength={8}
               value={newUserPass}
               onChange={(e) => setNewUserPass(e.target.value)}
-              placeholder="Password (min 6)"
+              placeholder="Password (min 8)"
               className="rounded-lg border border-[#2c313c] bg-[#1e2129] px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-[#3b82f6] focus:outline-none"
             />
             <select

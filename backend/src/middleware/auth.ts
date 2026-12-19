@@ -9,6 +9,7 @@ export interface AuthPayload {
   sub: string;
   username: string;
   role: UserRole;
+  tv: number;
 }
 
 declare global {
@@ -20,14 +21,16 @@ declare global {
 }
 
 export function signSessionToken(payload: AuthPayload): string {
-  return jwt.sign(payload, config.jwtSecret, {expiresIn: '24h'});
+  return jwt.sign(payload, config.jwtSecret, {algorithm: 'HS256', expiresIn: '24h'});
 }
 
 export function verifySessionToken(token: string): AuthPayload | null {
   try {
-    const decoded = jwt.verify(token, config.jwtSecret) as Partial<AuthPayload>;
-    if (!decoded.sub || !decoded.username || !decoded.role) return null;
-    return {sub: decoded.sub, username: decoded.username, role: decoded.role};
+    const decoded = jwt.verify(token, config.jwtSecret, {algorithms: ['HS256']}) as Partial<AuthPayload>;
+    if (!decoded.sub || !decoded.username || !decoded.role || typeof decoded.tv !== 'number') {
+      return null;
+    }
+    return {sub: decoded.sub, username: decoded.username, role: decoded.role, tv: decoded.tv};
   } catch {
     return null;
   }
@@ -104,12 +107,12 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     return;
   }
   const dbUser = findUserById(payload.sub);
-  if (!dbUser) {
+  if (!dbUser || dbUser.token_version !== payload.tv) {
     clearSessionCookie(req, res);
-    res.status(401).json({error: 'User account no longer exists'});
+    res.status(401).json({error: 'Session expired or revoked'});
     return;
   }
-  req.user = {sub: dbUser.id, username: dbUser.username, role: dbUser.role};
+  req.user = {sub: dbUser.id, username: dbUser.username, role: dbUser.role, tv: dbUser.token_version};
   next();
 }
 
@@ -129,4 +132,40 @@ export function requireCsrfProtection(req: Request, res: Response, next: NextFun
     }
   }
   next();
+}
+
+export function createRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  keyFn?: (req: Request) => string;
+  message?: string;
+}): (req: Request, res: Response, next: NextFunction) => void {
+  const hits = new Map<string, number[]>();
+  const cleanup = setInterval(() => {
+    const cutoff = Date.now() - options.windowMs;
+    for (const [k, timestamps] of hits.entries()) {
+      const kept = timestamps.filter((t) => t > cutoff);
+      if (kept.length === 0) hits.delete(k);
+      else hits.set(k, kept);
+    }
+  }, Math.min(options.windowMs, 60_000));
+  cleanup.unref();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const key = options.keyFn ? options.keyFn(req) : req.ip || 'unknown';
+    const current = (hits.get(key) || []).filter((t) => t > cutoff);
+
+    if (current.length >= options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((current[0] + options.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({error: options.message || 'Too many requests. Please try again later.'});
+      return;
+    }
+
+    current.push(now);
+    hits.set(key, current);
+    next();
+  };
 }

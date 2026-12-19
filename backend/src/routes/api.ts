@@ -7,6 +7,7 @@ import multer from 'multer';
 import {z} from 'zod';
 import {config} from '../config.js';
 import {
+  claimInitialAdmin,
   createUser,
   deleteBackupRow,
   deleteServerRow,
@@ -15,8 +16,8 @@ import {
   findUserByUsername,
   getAllocatedMemoryMb,
   getBackupById,
+  getBackupSettings,
   getServerById,
-  insertBackup,
   insertServer,
   listBackups,
   listServers,
@@ -24,23 +25,25 @@ import {
   needsInitialSetup,
   updateServer,
   updateUserPassword,
+  upsertBackupSettings,
 } from '../db.js';
 import {
   clearSessionCookie,
+  createRateLimiter,
   requireAdmin,
   requireAuth,
   setSessionCookie,
   signSessionToken,
 } from '../middleware/auth.js';
+import {performServerBackup, pruneOldBackups, restoreServerBackup} from '../services/backups.js';
 import {
-  createZipBackup,
   extractZipSafely,
   inspectModpackZip,
   listDirectory,
 } from '../services/files.js';
 import {checkPortAvailability, findNextFreePort} from '../services/ports.js';
 import {buildHostResources, type ContainerRuntime} from '../services/runtime.js';
-import {regenerateSftpPassword, syncSftpUsersFile} from '../services/sftp.js';
+import {getSftpConnectionInfo, regenerateSftpPassword, syncSftpUsersFile} from '../services/sftp.js';
 import {getMinecraftVersions} from '../services/versions.js';
 import type {ServerRecord, ServerSummary} from '../types.js';
 import {DEFAULT_SERVER_PROPERTIES, parseProperties, updateProperties} from '../utils/properties.js';
@@ -52,6 +55,7 @@ import {
   sanitizeCommand,
   sanitizeFilename,
   sanitizeId,
+  verifyDummyPassword,
   verifyPassword,
 } from '../utils/security.js';
 
@@ -63,8 +67,44 @@ const upload = multer({
   limits: {fileSize: config.maxUploadBytes},
 });
 
-// Track temporary modpack zip uploads by token (expire after 1 hour)
+const MANAGED_PROPERTY_KEYS = new Set(['server-port', 'rcon.port', 'rcon.password', 'enable-rcon']);
+const MODPACK_TTL_MS = 30 * 60 * 1000;
+
+// Track temporary modpack zip uploads by token and auto-expire stale files
 const modpackStaging = new Map<string, {filepath: string; originalName: string; name: string | null; createdAt: number}>();
+const modpackCleanupTimer = setInterval(() => {
+  const cutoff = Date.now() - MODPACK_TTL_MS;
+  for (const [token, entry] of modpackStaging.entries()) {
+    if (entry.createdAt < cutoff) {
+      fs.unlink(entry.filepath, () => {});
+      modpackStaging.delete(token);
+    }
+  }
+}, 5 * 60 * 1000);
+modpackCleanupTimer.unref();
+
+const loginRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyFn: (req) => {
+    const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase().slice(0, 32) : '';
+    return `${req.ip || 'unknown'}:${rawUser}`;
+  },
+  message: 'Too many sign-in attempts. Please wait 15 minutes and try again.',
+});
+
+const setupRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: 'Too many setup attempts. Please try again later.',
+});
+
+const passwordChangeRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyFn: (req) => req.user?.sub || req.ip || 'unknown',
+  message: 'Too many password change attempts. Please try again later.',
+});
 
 function toServerSummary(server: ServerRecord, metrics: ServerSummary['metrics']): ServerSummary {
   return {
@@ -141,7 +181,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const {verifySessionToken} = await import('../middleware/auth.js');
     const payload = verifySessionToken(token);
     const dbUser = payload ? findUserById(payload.sub) : undefined;
-    if (!dbUser) {
+    if (!payload || !dbUser || dbUser.token_version !== payload.tv) {
       clearSessionCookie(req, res);
       res.json({
         authenticated: false,
@@ -164,30 +204,30 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     });
   });
 
-  router.post('/auth/setup', (req, res) => {
-    if (!needsInitialSetup()) {
-      res.status(403).json({error: 'Initial admin setup is already complete'});
-      return;
-    }
+  router.post('/auth/setup', setupRateLimiter, (req, res) => {
     const schema = z.object({
       username: z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9_-]+$/),
-      password: z.string().min(6).max(128),
+      password: z.string().min(8).max(128),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({error: 'Username must be 3-32 alphanumeric characters and password at least 6 characters.'});
+      res.status(400).json({error: 'Username must be 3-32 alphanumeric characters and password at least 8 characters.'});
       return;
     }
-    const user = createUser(parsed.data.username, parsed.data.password, 'admin');
-    const token = signSessionToken({sub: user.id, username: user.username, role: user.role});
+    const user = claimInitialAdmin(parsed.data.username, parsed.data.password);
+    if (!user) {
+      res.status(403).json({error: 'Initial admin setup is already complete'});
+      return;
+    }
+    const token = signSessionToken({sub: user.id, username: user.username, role: user.role, tv: 0});
     setSessionCookie(req, res, token);
     res.status(201).json({user: {id: user.id, username: user.username, role: user.role}});
   });
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', loginRateLimiter, (req, res) => {
     const schema = z.object({
-      username: z.string().trim().min(1),
-      password: z.string().min(1),
+      username: z.string().trim().min(1).max(64),
+      password: z.string().min(1).max(128),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -195,11 +235,21 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       return;
     }
     const dbUser = findUserByUsername(parsed.data.username);
-    if (!dbUser || !verifyPassword(parsed.data.password, dbUser.password_hash)) {
+    if (!dbUser) {
+      verifyDummyPassword(parsed.data.password);
       res.status(401).json({error: 'Invalid username or password'});
       return;
     }
-    const token = signSessionToken({sub: dbUser.id, username: dbUser.username, role: dbUser.role});
+    if (!verifyPassword(parsed.data.password, dbUser.password_hash)) {
+      res.status(401).json({error: 'Invalid username or password'});
+      return;
+    }
+    const token = signSessionToken({
+      sub: dbUser.id,
+      username: dbUser.username,
+      role: dbUser.role,
+      tv: dbUser.token_version,
+    });
     setSessionCookie(req, res, token);
     res.json({user: {id: dbUser.id, username: dbUser.username, role: dbUser.role}});
   });
@@ -212,14 +262,14 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   /* ---- PROTECTED ROUTES ---- */
   router.use(requireAuth);
 
-  router.post('/auth/change-password', (req, res) => {
+  router.post('/auth/change-password', passwordChangeRateLimiter, (req, res) => {
     const schema = z.object({
-      currentPassword: z.string().min(1),
-      newPassword: z.string().min(6).max(128),
+      currentPassword: z.string().min(1).max(128),
+      newPassword: z.string().min(8).max(128),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({error: 'New password must be at least 6 characters long'});
+      res.status(400).json({error: 'New password must be at least 8 characters long'});
       return;
     }
     const dbUser = findUserById(req.user!.sub);
@@ -227,7 +277,16 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       res.status(400).json({error: 'Current password is incorrect'});
       return;
     }
-    updateUserPassword(dbUser.id, parsed.data.newPassword);
+    const nextVersion = updateUserPassword(dbUser.id, parsed.data.newPassword);
+    if (nextVersion !== null) {
+      const refreshedToken = signSessionToken({
+        sub: dbUser.id,
+        username: dbUser.username,
+        role: dbUser.role,
+        tv: nextVersion,
+      });
+      setSessionCookie(req, res, refreshedToken);
+    }
     res.json({ok: true});
   });
 
@@ -239,12 +298,12 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   router.post('/users', requireAdmin, (req, res) => {
     const schema = z.object({
       username: z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9_-]+$/),
-      password: z.string().min(6).max(128),
+      password: z.string().min(8).max(128),
       role: z.enum(['admin', 'user']).default('user'),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({error: 'Invalid username or password (min 6 chars)'});
+      res.status(400).json({error: 'Invalid username or password (min 8 chars)'});
       return;
     }
     if (findUserByUsername(parsed.data.username)) {
@@ -307,7 +366,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- MODPACK IMPORT ---- */
-  router.post('/servers/import-modpack', upload.single('file'), (req, res) => {
+  router.post('/servers/import-modpack', requireAdmin, upload.single('file'), (req, res) => {
     if (!req.file) {
       res.status(400).json({error: 'Please upload a .zip modpack archive'});
       return;
@@ -357,11 +416,11 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     res.json({server: toServerSummary(server, metrics)});
   });
 
-  router.post('/servers', async (req, res) => {
+  router.post('/servers', requireAdmin, async (req, res) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(48),
       type: z.enum(['PAPER', 'VANILLA', 'FABRIC', 'FORGE']),
-      version: z.string().trim().min(1).max(32),
+      version: z.string().trim().min(1).max(32).regex(/^[a-zA-Z0-9._-]+$/),
       motd: z.string().trim().max(120).default('A Minecraft Server managed by McServerDashboard'),
       memoryMb: z.number().int().min(1024),
       cpuCores: z.number().min(0.5),
@@ -509,7 +568,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     res.json({server: toServerSummary(updated, metrics)});
   });
 
-  router.patch('/servers/:id/resources', async (req, res) => {
+  router.patch('/servers/:id/resources', requireAdmin, async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const schema = z.object({
@@ -545,11 +604,14 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const currentMetrics = await runtime.getServerMetrics(server);
     const wasRunning = currentMetrics.status === 'online' || currentMetrics.status === 'starting';
 
+    const java = detectJavaRuntime(server.version);
     const updated = updateServer(server.id, {
       memoryMb: parsed.data.memoryMb,
       cpuCores: parsed.data.cpuCores,
       port: parsed.data.port,
       restartPolicy: parsed.data.restartPolicy ?? server.restartPolicy,
+      javaTag: java.javaTag,
+      javaLabel: java.javaLabel,
     });
     if (!updated) {
       res.status(404).json({error: 'Server not found'});
@@ -569,7 +631,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.delete('/servers/:id', async (req, res) => {
+  router.delete('/servers/:id', requireAdmin, async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const removeData = req.query.removeData === 'true';
@@ -577,12 +639,15 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       await runtime.removeServer(server);
       deleteServerRow(server.id);
       await syncSftpUsersFile(runtime);
-      if (removeData && fs.existsSync(server.dataDir)) {
-        fs.rmSync(server.dataDir, {recursive: true, force: true});
-      }
-      const backupDir = path.join(config.backupsDir, server.id);
-      if (removeData && fs.existsSync(backupDir)) {
-        fs.rmSync(backupDir, {recursive: true, force: true});
+      if (removeData) {
+        const safeDataDir = resolveSafePath(config.dataDir, server.id);
+        if (safeDataDir !== path.resolve(config.dataDir) && fs.existsSync(safeDataDir)) {
+          fs.rmSync(safeDataDir, {recursive: true, force: true});
+        }
+        const safeBackupDir = resolveSafePath(config.backupsDir, server.id);
+        if (safeBackupDir !== path.resolve(config.backupsDir) && fs.existsSync(safeBackupDir)) {
+          fs.rmSync(safeBackupDir, {recursive: true, force: true});
+        }
       }
       res.json({ok: true});
     } catch (err) {
@@ -664,31 +729,49 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     await runtime.ensureServerFiles(server);
-    const propsPath = path.join(server.dataDir, 'server.properties');
+    const propsPath = resolveSafePath(server.dataDir, 'server.properties');
     const raw = fs.existsSync(propsPath)
       ? fs.readFileSync(propsPath, 'utf8')
-      : DEFAULT_SERVER_PROPERTIES(server.motd, 25565);
-    res.json({raw, properties: parseProperties(raw)});
+      : DEFAULT_SERVER_PROPERTIES(server.motd, 25565, server.rconPassword);
+    const sanitizedProps = parseProperties(raw);
+    delete sanitizedProps['rcon.password'];
+    const redactedRaw = raw.replace(/^(rcon\.password\s*=).*$/m, '$1[managed-by-panel]');
+    res.json({raw: redactedRaw, properties: sanitizedProps});
   });
 
   router.put('/servers/:id/config', async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     await runtime.ensureServerFiles(server);
-    const propsPath = path.join(server.dataDir, 'server.properties');
+    const propsPath = resolveSafePath(server.dataDir, 'server.properties');
     const currentRaw = fs.existsSync(propsPath)
       ? fs.readFileSync(propsPath, 'utf8')
-      : DEFAULT_SERVER_PROPERTIES(server.motd, 25565);
+      : DEFAULT_SERVER_PROPERTIES(server.motd, 25565, server.rconPassword);
 
     let nextRaw = currentRaw;
     if (typeof req.body?.raw === 'string') {
       nextRaw = req.body.raw;
-    } else if (req.body?.properties && typeof req.body.properties === 'object') {
-      nextRaw = updateProperties(currentRaw, req.body.properties as Record<string, string | number | boolean>);
+    } else if (req.body?.properties && typeof req.body.properties === 'object' && !Array.isArray(req.body.properties)) {
+      const filtered: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(req.body.properties as Record<string, unknown>)) {
+        if (MANAGED_PROPERTY_KEYS.has(k)) continue;
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          filtered[k] = v;
+        }
+      }
+      nextRaw = updateProperties(currentRaw, filtered);
     } else {
       res.status(400).json({error: 'Provide either raw text or properties map'});
       return;
     }
+
+    // Always preserve panel-managed networking & RCON settings
+    nextRaw = updateProperties(nextRaw, {
+      'server-port': 25565,
+      'enable-rcon': true,
+      'rcon.port': 25575,
+      'rcon.password': server.rconPassword,
+    });
 
     fs.writeFileSync(propsPath, nextRaw, 'utf8');
     const parsedProps = parseProperties(nextRaw);
@@ -707,7 +790,10 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       }
     }
 
-    res.json({ok: true, restarted, raw: nextRaw, properties: parsedProps});
+    const sanitizedProps = {...parsedProps};
+    delete sanitizedProps['rcon.password'];
+    const redactedRaw = nextRaw.replace(/^(rcon\.password\s*=).*$/m, '$1[managed-by-panel]');
+    res.json({ok: true, restarted, raw: redactedRaw, properties: sanitizedProps});
   });
 
   /* ---- FILE MANAGER ---- */
@@ -728,7 +814,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     try {
-      const rel = String(req.query.path || '');
+      const rel = typeof req.query.path === 'string' ? req.query.path : '';
       const fullPath = resolveSafePath(server.dataDir, rel);
       if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
         res.status(404).json({error: 'File not found'});
@@ -750,16 +836,30 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     try {
-      const rel = String(req.body?.path || '');
+      const rel = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+      if (!rel) {
+        res.status(400).json({error: 'File path is required'});
+        return;
+      }
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
       const fullPath = resolveSafePath(server.dataDir, rel);
+      if (fullPath === path.resolve(server.dataDir)) {
+        res.status(400).json({error: 'Invalid file path'});
+        return;
+      }
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isDirectory()) {
+        res.status(400).json({error: 'Cannot write content to a directory'});
+        return;
+      }
       fs.mkdirSync(path.dirname(fullPath), {recursive: true});
-      fs.writeFileSync(fullPath, content, 'utf8');
-      if (path.basename(fullPath) === 'server.properties') {
+      const safeWritePath = resolveSafePath(server.dataDir, rel);
+      fs.writeFileSync(safeWritePath, content, 'utf8');
+      if (path.basename(safeWritePath) === 'server.properties') {
         const props = parseProperties(content);
         if (props.motd) updateServer(server.id, {motd: props.motd});
       }
-      res.json({ok: true});
+      const stat = fs.statSync(safeWritePath);
+      res.json({ok: true, path: rel, size: stat.size, modifiedAt: stat.mtime.toISOString()});
     } catch (err) {
       res.status(400).json({error: (err as Error).message});
     }
@@ -769,22 +869,29 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     try {
-      const rel = String(req.query.path || '');
+      const rel = typeof req.query.path === 'string' ? req.query.path : '';
       const fullPath = resolveSafePath(server.dataDir, rel);
       if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
         res.status(404).json({error: 'File not found'});
         return;
       }
-      res.download(fullPath, path.basename(fullPath));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.download(fullPath, sanitizeFilename(path.basename(fullPath)));
     } catch (err) {
       res.status(400).json({error: (err as Error).message});
     }
   });
 
   router.post('/servers/:id/files/upload', upload.array('files', 20), (req, res) => {
-    const server = requireServer(req, res);
-    if (!server) return;
     const files = (req.files as Express.Multer.File[]) || [];
+    const cleanupUploaded = () => {
+      for (const file of files) fs.unlink(file.path, () => {});
+    };
+    const server = requireServer(req, res);
+    if (!server) {
+      cleanupUploaded();
+      return;
+    }
     try {
       const targetRel = typeof req.body?.path === 'string' ? req.body.path : '';
       const targetDir = resolveSafePath(server.dataDir, targetRel);
@@ -799,7 +906,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       }
       res.json({ok: true, files: saved});
     } catch (err) {
-      for (const file of files) fs.unlink(file.path, () => {});
+      cleanupUploaded();
       res.status(400).json({error: (err as Error).message});
     }
   });
@@ -809,7 +916,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     if (!server) return;
     try {
       const parentRel = typeof req.body?.path === 'string' ? req.body.path : '';
-      const folderName = sanitizeFilename(String(req.body?.name || ''));
+      const folderName = sanitizeFilename(typeof req.body?.name === 'string' ? req.body.name : '');
       const parentDir = resolveSafePath(server.dataDir, parentRel);
       const target = resolveSafePath(parentDir, folderName);
       fs.mkdirSync(target, {recursive: true});
@@ -823,8 +930,8 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     try {
-      const rel = String(req.body?.path || '');
-      const newName = sanitizeFilename(String(req.body?.newName || ''));
+      const rel = typeof req.body?.path === 'string' ? req.body.path : '';
+      const newName = sanitizeFilename(typeof req.body?.newName === 'string' ? req.body.newName : '');
       const source = resolveSafePath(server.dataDir, rel);
       if (!fs.existsSync(source) || source === path.resolve(server.dataDir)) {
         res.status(400).json({error: 'Invalid source path'});
@@ -842,7 +949,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     try {
-      const rel = String(req.body?.path || '');
+      const rel = typeof req.body?.path === 'string' ? req.body.path : '';
       const zipPath = resolveSafePath(server.dataDir, rel);
       if (!fs.existsSync(zipPath) || path.extname(zipPath).toLowerCase() !== '.zip') {
         res.status(400).json({error: 'Target file is not a valid .zip archive'});
@@ -860,7 +967,11 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     try {
-      const rel = String(req.query.path || req.body?.path || '');
+      const rel = typeof req.query.path === 'string'
+        ? req.query.path
+        : typeof req.body?.path === 'string'
+          ? req.body.path
+          : '';
       const target = resolveSafePath(server.dataDir, rel);
       if (target === path.resolve(server.dataDir)) {
         res.status(400).json({error: 'Cannot delete server root directory'});
@@ -878,16 +989,15 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- SFTP CREDENTIALS ---- */
-  router.get('/servers/:id/sftp', (req, res) => {
+  router.get('/servers/:id/sftp', async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
-    res.json({
-      host: config.publicHost,
-      port: config.sftpPort,
-      username: server.sftpUser,
-      password: server.sftpPassword,
-      command: `sftp -P ${config.sftpPort} ${server.sftpUser}@${config.publicHost}`,
-    });
+    try {
+      const info = await getSftpConnectionInfo(server, runtime);
+      res.json(info);
+    } catch (err) {
+      res.status(500).json({error: (err as Error).message});
+    }
   });
 
   router.post('/servers/:id/sftp', async (req, res) => {
@@ -906,28 +1016,64 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     const rows = listBackups(server.id);
-    res.json({backups: rows});
+    const settings = getBackupSettings(server.id);
+    res.json({backups: rows, settings});
+  });
+
+  router.get('/servers/:id/backups/settings', (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    res.json({settings: getBackupSettings(server.id)});
+  });
+
+  router.put('/servers/:id/backups/settings', (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    const schema = z.object({
+      enabled: z.boolean(),
+      intervalHours: z.number().int().min(1).max(720),
+      maxBackups: z.number().int().min(0).max(200),
+      excludeLogs: z.boolean(),
+      saveBeforeBackup: z.boolean(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Invalid backup configuration values'});
+      return;
+    }
+    const settings = upsertBackupSettings(server.id, parsed.data);
+    const pruned = settings.maxBackups > 0 ? pruneOldBackups(server.id, settings.maxBackups) : 0;
+    const backups = listBackups(server.id);
+    res.json({settings, pruned, backups});
   });
 
   router.post('/servers/:id/backups', async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
-      await runtime.ensureServerFiles(server);
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const safeName = server.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || server.id;
-      const filename = `${safeName}-${stamp}.zip`;
-      const {sizeBytes} = await createZipBackup(server.dataDir, server.id, filename);
-      const backup = insertBackup({
-        id: crypto.randomUUID(),
-        serverId: server.id,
-        filename,
-        sizeBytes,
-        createdAt: new Date().toISOString(),
-      });
-      res.status(201).json({backup});
+      const {backup, pruned} = await performServerBackup(server, runtime, {auto: false});
+      const backups = listBackups(server.id);
+      const settings = getBackupSettings(server.id);
+      res.status(201).json({backup, pruned, backups, settings});
     } catch (err) {
       res.status(500).json({error: `Backup failed: ${(err as Error).message}`});
+    }
+  });
+
+  router.post('/servers/:id/backups/:backupId/restore', async (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    const backup = getBackupById(getParam(req.params.backupId));
+    if (!backup || backup.serverId !== server.id) {
+      res.status(404).json({error: 'Backup not found'});
+      return;
+    }
+    try {
+      const result = await restoreServerBackup(server, backup, runtime);
+      const metrics = await runtime.getServerMetrics(server);
+      res.json({ok: true, restarted: result.restarted, server: toServerSummary(server, metrics)});
+    } catch (err) {
+      res.status(500).json({error: `Restore failed: ${(err as Error).message}`});
     }
   });
 
@@ -945,7 +1091,8 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       res.status(404).json({error: 'Backup file missing on disk'});
       return;
     }
-    res.download(fullPath, backup.filename);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.download(fullPath, sanitizeFilename(backup.filename));
   });
 
   router.delete('/servers/:id/backups/:backupId', (req, res) => {

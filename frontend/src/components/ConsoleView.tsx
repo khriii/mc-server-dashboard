@@ -91,6 +91,7 @@ export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
 
   const isOnline = server.metrics.status === 'online';
   const isStarting = server.metrics.status === 'starting';
+  const isStopping = server.metrics.status === 'stopping';
 
   async function runCommand(rawCmd: string) {
     if (!server) return;
@@ -156,14 +157,14 @@ export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
           className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1 text-xs font-medium capitalize ${
             isOnline
               ? 'border-[#22c55e]/40 bg-[#22c55e]/10 text-[#4ade80]'
-              : isStarting
+              : isStarting || isStopping
                 ? 'border-[#eab308]/40 bg-[#eab308]/10 text-[#facc15]'
                 : 'border-[#39404f] bg-[#1e2129] text-slate-300'
           }`}
         >
           <span
             className={`h-2 w-2 rounded-full ${
-              isOnline ? 'bg-[#22c55e]' : isStarting ? 'bg-[#eab308]' : 'bg-slate-500'
+              isOnline ? 'bg-[#22c55e]' : isStarting || isStopping ? 'bg-[#eab308]' : 'bg-slate-500'
             }`}
           />
           {server.metrics.status}
@@ -298,7 +299,7 @@ export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
             <div className="space-y-2.5">
               <button
                 type="button"
-                disabled={isOnline || isStarting}
+                disabled={isOnline || isStarting || isStopping}
                 onClick={() => void onLifecycle(server.id, 'start')}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#22c55e]/35 bg-[#22c55e]/15 py-2.5 text-sm font-medium text-[#4ade80] transition-colors hover:bg-[#22c55e]/25 disabled:opacity-40"
               >
@@ -306,7 +307,7 @@ export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
               </button>
               <button
                 type="button"
-                disabled={!isOnline && !isStarting}
+                disabled={(!isOnline && !isStarting) || isStopping}
                 onClick={() => void onLifecycle(server.id, 'restart')}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#2c313c] bg-[#181b22] py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-[#232732] disabled:opacity-40"
               >
@@ -314,15 +315,15 @@ export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
               </button>
               <button
                 type="button"
-                disabled={!isOnline && !isStarting}
+                disabled={(!isOnline && !isStarting) || isStopping}
                 onClick={() => void onLifecycle(server.id, 'stop')}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#eab308]/35 bg-[#eab308]/10 py-2.5 text-sm font-medium text-[#facc15] transition-colors hover:bg-[#eab308]/20 disabled:opacity-40"
               >
-                <Square size={15} /> Stop Server
+                <Square size={15} /> {isStopping ? 'Stopping...' : 'Stop Server'}
               </button>
               <button
                 type="button"
-                disabled={!isOnline && !isStarting}
+                disabled={!isOnline && !isStarting && !isStopping}
                 onClick={() => void onLifecycle(server.id, 'kill')}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#ef4444]/35 bg-[#ef4444]/10 py-2.5 text-sm font-medium text-[#f87171] transition-colors hover:bg-[#ef4444]/20 disabled:opacity-40"
               >

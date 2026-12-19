@@ -37,11 +37,30 @@ services:
     image: atmoz/sftp:latest
     container_name: mc-sftp
     restart: unless-stopped
+    cap_add:
+      - SYS_ADMIN
     ports:
       - "${SFTP_PORT:-2222}:22"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mkdir -p /etc/sftp.d
+        cat <<'EOF' > /etc/sftp.d/bind-servers.sh
+        #!/bin/sh
+        if [ -f /etc/sftp/mounts.conf ]; then
+          while IFS=: read -r user dir; do
+            [ -z "$$user" ] && continue
+            [ -z "$$dir" ] && continue
+            mkdir -p "/home/$$user/data" "/mnt/servers/$$dir"
+            mountpoint -q "/home/$$user/data" || mount --bind "/mnt/servers/$$dir" "/home/$$user/data" || true
+          done < /etc/sftp/mounts.conf
+        fi
+        EOF
+        chmod +x /etc/sftp.d/bind-servers.sh
+        exec /entrypoint
     volumes:
       - sftp_config:/etc/sftp:ro
-      - ${DATA_DIR:-/srv/minecraft/servers}:/home
+      - ${DATA_DIR:-/srv/minecraft/servers}:/mnt/servers
     networks:
       - mcnet
     depends_on:

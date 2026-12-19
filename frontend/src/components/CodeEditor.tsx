@@ -5,7 +5,9 @@ interface CodeEditorProps {
   onChange: (next: string) => void;
   language?: 'properties' | 'json' | 'yaml' | 'plain';
   minHeight?: string;
+  fillParent?: boolean;
   readOnly?: boolean;
+  onSaveShortcut?: () => void;
 }
 
 function highlightLine(line: string, language: CodeEditorProps['language']): ReactNode {
@@ -70,7 +72,9 @@ export function CodeEditor({
   onChange,
   language = 'properties',
   minHeight = '380px',
+  fillParent = false,
   readOnly = false,
+  onSaveShortcut,
 }: CodeEditorProps) {
   const preRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
@@ -87,6 +91,13 @@ export function CodeEditor({
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (onSaveShortcut && !readOnly) {
+        e.preventDefault();
+        onSaveShortcut();
+      }
+      return;
+    }
     if (e.key === 'Tab') {
       e.preventDefault();
       const target = e.currentTarget;
@@ -102,8 +113,10 @@ export function CodeEditor({
 
   return (
     <div
-      className="relative flex overflow-hidden rounded-xl border border-[#2c313c] bg-[#0c0f15] font-mono text-[13px] leading-6"
-      style={{minHeight, height: minHeight}}
+      className={`relative flex overflow-hidden rounded-xl border border-[#2c313c] bg-[#0c0f15] font-mono text-[13px] leading-6 ${
+        fillParent ? 'h-full min-h-0 flex-1' : ''
+      }`}
+      style={fillParent ? undefined : {minHeight, height: minHeight}}
     >
       {/* Line numbers */}
       <div

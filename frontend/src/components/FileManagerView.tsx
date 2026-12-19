@@ -10,6 +10,8 @@ import {
   Folder,
   FolderPlus,
   KeyRound,
+  Maximize2,
+  Minimize2,
   Pencil,
   RefreshCw,
   Save,
@@ -69,7 +71,13 @@ export function FileManagerView({server}: FileManagerViewProps) {
   const [showSftpPass, setShowSftpPass] = useState(false);
   const [rotatingSftp, setRotatingSftp] = useState(false);
 
-  const [editingFile, setEditingFile] = useState<{path: string; name: string; content: string} | null>(null);
+  const [editingFile, setEditingFile] = useState<{
+    path: string;
+    name: string;
+    content: string;
+    originalContent: string;
+  } | null>(null);
+  const [editorMaximized, setEditorMaximized] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
 
   const [mkdirOpen, setMkdirOpen] = useState(false);
@@ -78,13 +86,15 @@ export function FileManagerView({server}: FileManagerViewProps) {
   const [renameDraft, setRenameDraft] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
 
+  const serverId = server?.id ?? null;
+
   const loadDirectory = useCallback(
-    async (relPath: string) => {
-      if (!server) return;
+    async (relPath: string, targetId = serverId) => {
+      if (!targetId) return;
       setLoading(true);
       try {
         const res = await apiRequest<{path: string; entries: FileEntry[]}>(
-          `/api/servers/${server.id}/files?path=${encodeURIComponent(relPath)}`
+          `/api/servers/${targetId}/files?path=${encodeURIComponent(relPath)}`
         );
         setCurrentPath(res.path);
         setEntries(res.entries);
@@ -94,19 +104,24 @@ export function FileManagerView({server}: FileManagerViewProps) {
         setLoading(false);
       }
     },
-    [server, notify]
+    [serverId, notify]
   );
 
   useEffect(() => {
     setCurrentPath('');
     setEditingFile(null);
+    setEditorMaximized(false);
     setShowSftpPass(false);
-    if (!server) return;
-    void loadDirectory('');
-    apiRequest<SftpCredentials>(`/api/servers/${server.id}/sftp`)
+    if (!serverId) {
+      setEntries([]);
+      setSftp(null);
+      return;
+    }
+    void loadDirectory('', serverId);
+    apiRequest<SftpCredentials>(`/api/servers/${serverId}/sftp`)
       .then((res) => setSftp(res))
       .catch(() => setSftp(null));
-  }, [server?.id, loadDirectory]);
+  }, [serverId, loadDirectory]);
 
   if (!server) {
     return (
@@ -165,7 +180,13 @@ export function FileManagerView({server}: FileManagerViewProps) {
       const res = await apiRequest<{path: string; content: string}>(
         `/api/servers/${server.id}/files/content?path=${encodeURIComponent(entry.path)}`
       );
-      setEditingFile({path: res.path, name: entry.name, content: res.content});
+      setEditingFile({
+        path: res.path,
+        name: entry.name,
+        content: res.content,
+        originalContent: res.content,
+      });
+      setEditorMaximized(false);
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Could not open file', 'error');
     }
@@ -175,12 +196,12 @@ export function FileManagerView({server}: FileManagerViewProps) {
     if (!server || !editingFile) return;
     setSavingFile(true);
     try {
-      await apiRequest(`/api/servers/${server.id}/files/content`, {
+      await apiRequest<{ok: boolean; size?: number; modifiedAt?: string}>(`/api/servers/${server.id}/files/content`, {
         method: 'PUT',
         body: JSON.stringify({path: editingFile.path, content: editingFile.content}),
       });
+      setEditingFile((prev) => (prev ? {...prev, originalContent: prev.content} : null));
       notify(`Saved ${editingFile.name}`, 'success');
-      setEditingFile(null);
       await loadDirectory(currentPath);
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Failed to save file', 'error');
@@ -274,7 +295,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
         <div>
           <h1 className="text-xl font-semibold text-white">File Manager</h1>
           <p className="mt-0.5 text-xs text-slate-400">
-            Strictly confined to <span className="font-mono text-slate-300">{server.dataDir}</span>
+            Location: <span className="font-mono text-slate-300">{server.dataDir}</span>
           </p>
         </div>
 
@@ -304,8 +325,32 @@ export function FileManagerView({server}: FileManagerViewProps) {
           <div className="flex items-center gap-2.5">
             <KeyRound size={18} className="text-[#3b82f6]" />
             <div>
-              <h2 className="text-sm font-semibold text-white">SFTP Connection</h2>
-              <p className="text-xs text-slate-400">Dedicated credentials scoped to this server folder</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-white">SFTP Connection</h2>
+                {sftp && (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                      sftp.demoMode
+                        ? 'border-[#eab308]/40 bg-[#eab308]/10 text-[#facc15]'
+                        : sftp.containerRunning && sftp.usersSynced
+                          ? 'border-[#22c55e]/40 bg-[#22c55e]/10 text-[#4ade80]'
+                          : 'border-[#ef4444]/40 bg-[#ef4444]/10 text-[#f87171]'
+                    }`}
+                  >
+                    {sftp.demoMode
+                      ? 'Demo Mode'
+                      : sftp.containerRunning && sftp.usersSynced
+                        ? 'Online'
+                        : sftp.containerRunning
+                          ? 'Sync Needed'
+                          : 'Container Offline'}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400">
+                Dedicated credentials scoped to this server folder (remote path:{' '}
+                <span className="font-mono text-slate-300">{sftp?.remotePath || '/data'}</span>)
+              </p>
             </div>
           </div>
           <button
@@ -553,44 +598,81 @@ export function FileManagerView({server}: FileManagerViewProps) {
       </div>
 
       {/* Inline File Editor Modal */}
-      {editingFile && (
-        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]">
-          <div className="animate-modal-in flex w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#2c313c] bg-[#1e2129] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-[#2c313c] px-5 py-4">
-              <div>
-                <h3 className="font-mono text-sm font-semibold text-white">{editingFile.name}</h3>
-                <p className="font-mono text-xs text-slate-400">/{editingFile.path}</p>
+      {editingFile && (() => {
+        const isDirty = editingFile.content !== editingFile.originalContent;
+        return (
+          <div
+            className={`fixed inset-0 z-[75] flex items-center justify-center bg-black/75 backdrop-blur-[2px] ${
+              editorMaximized ? 'p-0' : 'p-4'
+            }`}
+          >
+            <div
+              className={`animate-modal-in flex flex-col overflow-hidden border border-[#2c313c] bg-[#1e2129] shadow-2xl transition-all duration-150 ${
+                editorMaximized
+                  ? 'h-screen w-screen max-w-none rounded-none border-0'
+                  : 'h-[85vh] w-[95vw] max-w-6xl rounded-2xl'
+              }`}
+            >
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[#2c313c] px-5 py-3.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h3 className="truncate font-mono text-sm font-semibold text-white">{editingFile.name}</h3>
+                    {isDirty ? (
+                      <span className="rounded-md border border-[#eab308]/40 bg-[#eab308]/10 px-2 py-0.5 text-[11px] font-medium text-[#facc15]">
+                        Unsaved
+                      </span>
+                    ) : (
+                      <span className="rounded-md border border-[#22c55e]/30 bg-[#22c55e]/10 px-2 py-0.5 text-[11px] font-medium text-[#4ade80]">
+                        Saved
+                      </span>
+                    )}
+                  </div>
+                  <p className="truncate font-mono text-xs text-slate-400">/{editingFile.path}</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingFile}
+                    onClick={() => void saveEditedFile()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#16a34a] disabled:opacity-50"
+                  >
+                    <Save size={14} /> {savingFile ? 'Saving...' : 'Save File'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditorMaximized((v) => !v)}
+                    title={editorMaximized ? 'Restore editor size' : 'Maximize editor'}
+                    aria-label={editorMaximized ? 'Restore editor size' : 'Maximize editor'}
+                    className="rounded-lg border border-[#2c313c] bg-[#181b22] p-1.5 text-slate-300 transition-colors hover:bg-[#232732] hover:text-white"
+                  >
+                    {editorMaximized ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingFile(null);
+                      setEditorMaximized(false);
+                    }}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+                    aria-label="Close editor"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={savingFile}
-                  onClick={() => void saveEditedFile()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#16a34a] disabled:opacity-50"
-                >
-                  <Save size={14} /> {savingFile ? 'Saving...' : 'Save File'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingFile(null)}
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
-                  aria-label="Close editor"
-                >
-                  <X size={18} />
-                </button>
+              <div className="flex min-h-0 flex-1 flex-col p-4">
+                <CodeEditor
+                  value={editingFile.content}
+                  language={detectEditorLanguage(editingFile.name)}
+                  fillParent
+                  onSaveShortcut={() => void saveEditedFile()}
+                  onChange={(next) => setEditingFile((prev) => (prev ? {...prev, content: next} : null))}
+                />
               </div>
-            </div>
-            <div className="p-4">
-              <CodeEditor
-                value={editingFile.content}
-                language={detectEditorLanguage(editingFile.name)}
-                minHeight="440px"
-                onChange={(next) => setEditingFile((prev) => (prev ? {...prev, content: next} : null))}
-              />
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* New Folder Modal */}
       {mkdirOpen && (

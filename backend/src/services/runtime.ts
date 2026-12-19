@@ -6,19 +6,31 @@ import path from 'path';
 import Docker from 'dockerode';
 import {config} from '../config.js';
 import type {HostResources, LogLine, ServerMetrics, ServerRecord, ServerStatus} from '../types.js';
-import {DEFAULT_SERVER_PROPERTIES} from '../utils/properties.js';
-import {getItzgImage} from '../utils/security.js';
+import {DEFAULT_SERVER_PROPERTIES, parseProperties, updateProperties} from '../utils/properties.js';
+import {detectJavaRuntime, getItzgImage} from '../utils/security.js';
 import {calculateDirectorySizeBytes} from './files.js';
+import {resolveForgeVersion} from './versions.js';
 
 export interface LogStreamHandle {
   stop: () => void;
+}
+
+export interface HostSpecs {
+  cpuCoresTotal: number;
+  memoryTotalMb: number;
+  hostCpuPercent: number;
+  diskTotalMb: number;
+  diskUsedMb: number;
+  dockerOs: string | null;
+  isWsl: boolean;
+  hostSpecsSource: 'docker-info' | 'os' | 'demo';
 }
 
 export interface ContainerRuntime {
   readonly isDemo: boolean;
   init(): Promise<void>;
   getDockerStatus(): Promise<{connected: boolean; error: string | null}>;
-  getHostSpecs(): Promise<{cpuCoresTotal: number; memoryTotalMb: number; hostCpuPercent: number; diskTotalMb: number; diskUsedMb: number}>;
+  getHostSpecs(): Promise<HostSpecs>;
   ensureServerFiles(server: ServerRecord): Promise<void>;
   createContainer(server: ServerRecord, startAfter?: boolean): Promise<string>;
   recreateContainer(server: ServerRecord, wasRunning: boolean): Promise<string>;
@@ -28,13 +40,14 @@ export interface ContainerRuntime {
   restartServer(server: ServerRecord): Promise<void>;
   removeServer(server: ServerRecord): Promise<void>;
   getServerMetrics(server: ServerRecord): Promise<ServerMetrics>;
-  executeCommand(server: ServerRecord, command: string): Promise<string>;
+  executeCommand(server: ServerRecord, command: string, silent?: boolean): Promise<string>;
   getRecentLogs(server: ServerRecord, tail?: number): Promise<LogLine[]>;
   attachLogStream(server: ServerRecord, onLine: (line: LogLine) => void): LogStreamHandle;
   listUsedHostPorts(): Promise<number[]>;
   onStatusChange(listener: (serverId: string, status: ServerStatus) => void): () => void;
   onLogLine(listener: (serverId: string, line: LogLine) => void): () => void;
   restartSftpContainer(): Promise<void>;
+  isSftpContainerRunning(): Promise<boolean>;
 }
 
 function formatTimeNow(): string {
@@ -115,6 +128,7 @@ export class DockerRuntime implements ContainerRuntime {
   private logSeq = 0;
   private playerCache = new Map<string, {online: number; max: number; checkedAt: number}>();
   private diskCache = new Map<string, {bytes: number; checkedAt: number}>();
+  private stoppingServers = new Set<string>();
 
   constructor() {
     this.docker = new Docker({socketPath: config.dockerSocket});
@@ -149,23 +163,35 @@ export class DockerRuntime implements ContainerRuntime {
     }
   }
 
-  async getHostSpecs(): Promise<{cpuCoresTotal: number; memoryTotalMb: number; hostCpuPercent: number; diskTotalMb: number; diskUsedMb: number}> {
+  async getHostSpecs(): Promise<HostSpecs> {
     const disk = getDiskStats();
     try {
       const info = await this.docker.info();
-      const totalMemBytes = typeof info.MemTotal === 'number' && info.MemTotal > 0 ? info.MemTotal : os.totalmem();
-      const ncpu = typeof info.NCPU === 'number' && info.NCPU > 0 ? info.NCPU : os.cpus().length;
+      const hasDockerMem = typeof info.MemTotal === 'number' && info.MemTotal > 0;
+      const hasDockerCpu = typeof info.NCPU === 'number' && info.NCPU > 0;
+      const totalMemBytes = hasDockerMem ? info.MemTotal : os.totalmem();
+      const ncpu = hasDockerCpu ? info.NCPU : os.cpus().length;
+      const dockerOs = typeof info.OperatingSystem === 'string' && info.OperatingSystem.trim() ? info.OperatingSystem.trim() : null;
+      const kernel = typeof info.KernelVersion === 'string' ? info.KernelVersion : '';
+      const isWsl = /docker desktop/i.test(dockerOs || '') || /microsoft|wsl/i.test(kernel);
       return {
         cpuCoresTotal: Math.max(1, ncpu),
         memoryTotalMb: Math.max(1024, Math.floor(totalMemBytes / (1024 * 1024))),
         hostCpuPercent: getCpuPercentFromOs(),
+        dockerOs,
+        isWsl,
+        hostSpecsSource: hasDockerMem || hasDockerCpu ? 'docker-info' : 'os',
         ...disk,
       };
     } catch {
+      const kernel = os.release();
       return {
         cpuCoresTotal: Math.max(1, os.cpus().length),
         memoryTotalMb: Math.max(1024, Math.floor(os.totalmem() / (1024 * 1024))),
         hostCpuPercent: getCpuPercentFromOs(),
+        dockerOs: null,
+        isWsl: /microsoft|wsl/i.test(kernel),
+        hostSpecsSource: 'os',
         ...disk,
       };
     }
@@ -175,7 +201,21 @@ export class DockerRuntime implements ContainerRuntime {
     fs.mkdirSync(server.dataDir, {recursive: true});
     const propsPath = path.join(server.dataDir, 'server.properties');
     if (!fs.existsSync(propsPath)) {
-      fs.writeFileSync(propsPath, DEFAULT_SERVER_PROPERTIES(server.motd, 25565), 'utf8');
+      fs.writeFileSync(propsPath, DEFAULT_SERVER_PROPERTIES(server.motd, 25565, server.rconPassword), 'utf8');
+    } else {
+      const raw = fs.readFileSync(propsPath, 'utf8');
+      const props = parseProperties(raw);
+      if (props['enable-rcon'] !== 'true' || !props['rcon.password'] || props['rcon.password'] !== server.rconPassword) {
+        fs.writeFileSync(
+          propsPath,
+          updateProperties(raw, {
+            'enable-rcon': 'true',
+            'rcon.port': '25575',
+            'rcon.password': server.rconPassword,
+          }),
+          'utf8'
+        );
+      }
     }
     const eulaPath = path.join(server.dataDir, 'eula.txt');
     if (!fs.existsSync(eulaPath)) {
@@ -210,8 +250,36 @@ export class DockerRuntime implements ContainerRuntime {
 
   async createContainer(server: ServerRecord, startAfter = false): Promise<string> {
     await this.ensureServerFiles(server);
-    const image = getItzgImage(server.javaTag);
+    const java = detectJavaRuntime(server.version);
+    const image = getItzgImage(java.javaTag);
     await this.ensureImage(image, server.id);
+
+    const env = [
+      'EULA=TRUE',
+      `TYPE=${server.type}`,
+      `VERSION=${server.version}`,
+      `MEMORY=${server.memoryMb}M`,
+      `MOTD=${server.motd}`,
+      'ENABLE_RCON=true',
+      `RCON_PASSWORD=${server.rconPassword}`,
+      'RCON_PORT=25575',
+      'RCON_HOST=127.0.0.1',
+      'STOP_DURATION=30',
+      'SERVER_PORT=25565',
+      'OVERRIDE_SERVER_PROPERTIES=false',
+      'TZ=UTC',
+    ];
+
+    if (server.type === 'FORGE') {
+      const forgeVersion = await resolveForgeVersion(server.version);
+      if (forgeVersion) {
+        env.push(`FORGE_VERSION=${forgeVersion}`);
+        this.emitSystemLog(server.id, `[McServerDashboard] Resolved Forge build ${forgeVersion} for Minecraft ${server.version}.`);
+      } else {
+        env.push('FORGE_VERSION=LATEST');
+        this.emitSystemLog(server.id, `[McServerDashboard] Forge promotions unavailable; falling back to FORGE_VERSION=LATEST for Minecraft ${server.version}.`);
+      }
+    }
 
     const hostBindDir = path.posix.join(config.hostDataDir.replace(/\\/g, '/'), server.id);
     const container = await this.docker.createContainer({
@@ -224,19 +292,7 @@ export class DockerRuntime implements ContainerRuntime {
         'mcserverdashboard.id': server.id,
         'mcserverdashboard.name': server.name,
       },
-      Env: [
-        'EULA=TRUE',
-        `TYPE=${server.type}`,
-        `VERSION=${server.version}`,
-        `MEMORY=${server.memoryMb}M`,
-        `MOTD=${server.motd}`,
-        'ENABLE_RCON=true',
-        `RCON_PASSWORD=${server.rconPassword}`,
-        'RCON_PORT=25575',
-        'SERVER_PORT=25565',
-        'OVERRIDE_SERVER_PROPERTIES=false',
-        'TZ=UTC',
-      ],
+      Env: env,
       ExposedPorts: {
         '25565/tcp': {},
       },
@@ -282,10 +338,19 @@ export class DockerRuntime implements ContainerRuntime {
   }
 
   async startServer(server: ServerRecord): Promise<void> {
+    if (this.stoppingServers.has(server.id)) {
+      throw new Error('Server is currently stopping. Please wait a moment.');
+    }
     const container = await this.getContainer(server);
     if (!container) {
       throw new Error(`Container ${server.containerName} not found. Try recreating the container.`);
     }
+    const inspect = await container.inspect().catch(() => null);
+    if (inspect?.State?.Running) {
+      this.emitter.emit('status', server.id, 'online');
+      return;
+    }
+    await this.ensureServerFiles(server);
     this.emitter.emit('status', server.id, 'starting');
     this.emitSystemLog(server.id, `[McServerDashboard] Starting container ${server.containerName}...`);
     await container.start();
@@ -293,21 +358,32 @@ export class DockerRuntime implements ContainerRuntime {
   }
 
   async stopServer(server: ServerRecord): Promise<void> {
+    if (this.stoppingServers.has(server.id)) {
+      return;
+    }
     const container = await this.getContainer(server);
     if (!container) return;
-    this.emitter.emit('status', server.id, 'stopping');
-    this.emitSystemLog(server.id, '[McServerDashboard] Sending graceful RCON stop command...');
-    try {
-      await this.executeCommand(server, 'stop');
-    } catch {
-      // Fallback to docker stop
+
+    const inspect = await container.inspect().catch(() => null);
+    if (!inspect?.State?.Running) {
+      this.emitter.emit('status', server.id, 'offline');
+      return;
     }
+
+    this.stoppingServers.add(server.id);
+    this.emitter.emit('status', server.id, 'stopping');
+    this.emitSystemLog(server.id, '[McServerDashboard] Stopping server gracefully...');
     try {
-      await container.stop({t: 25});
+      // itzg/minecraft-server's mc-server-runner handles SIGTERM gracefully
+      // (flushing worlds and stopping cleanly), avoiding double-stop RCON errors.
+      await container.stop({t: 30});
     } catch (err) {
       const code = (err as {statusCode?: number}).statusCode;
       if (code !== 304) throw err;
+    } finally {
+      this.stoppingServers.delete(server.id);
     }
+    this.playerCache.delete(server.id);
     this.emitter.emit('status', server.id, 'offline');
     this.emitSystemLog(server.id, '[McServerDashboard] Server stopped cleanly.');
   }
@@ -351,27 +427,42 @@ export class DockerRuntime implements ContainerRuntime {
     await this.removeContainerOnly(server);
   }
 
-  async executeCommand(server: ServerRecord, command: string): Promise<string> {
+  async executeCommand(server: ServerRecord, command: string, silent = false): Promise<string> {
+    if (this.stoppingServers.has(server.id)) {
+      if (silent) return '';
+      throw new Error('Server is currently stopping.');
+    }
     const container = await this.getContainer(server);
     if (!container) {
+      if (silent) return '';
+      throw new Error('Server container is not running.');
+    }
+    const inspect = await container.inspect().catch(() => null);
+    if (!inspect?.State?.Running) {
+      if (silent) return '';
       throw new Error('Server container is not running.');
     }
     const exec = await container.exec({
-      Cmd: ['rcon-cli', '--password', server.rconPassword, command],
+      Cmd: ['rcon-cli', '--host', '127.0.0.1', '--port', '25575', '--password', server.rconPassword, command],
       AttachStdout: true,
       AttachStderr: true,
     });
     const stream = await exec.start({hijack: true, stdin: false});
-    const output = await new Promise<string>((resolve) => {
+    const rawBuf = await new Promise<Buffer>((resolve) => {
       const chunks: Buffer[] = [];
+      const timer = setTimeout(() => resolve(Buffer.concat(chunks)), 4000);
       stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-      stream.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      stream.on('error', () => resolve(''));
-      setTimeout(() => resolve(Buffer.concat(chunks).toString('utf8')), 4000);
+      stream.on('end', () => {
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks));
+      });
+      stream.on('error', () => {
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks));
+      });
     });
-    // Strip docker multiplexed header bytes if present
-    const clean = output.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').trim();
-    if (clean) {
+    const clean = this.stripDockerHeaders(rawBuf).replace(/\r/g, '').trim();
+    if (!silent && !this.stoppingServers.has(server.id) && clean) {
       this.emitSystemLog(server.id, `[RCON] ${clean}`);
     }
     return clean;
@@ -432,12 +523,12 @@ export class DockerRuntime implements ContainerRuntime {
       const startedAt = inspect.State?.StartedAt ? Date.parse(inspect.State.StartedAt) : Date.now();
       const uptimeSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
 
-      // Lightly poll player count via RCON every 20 seconds when healthy
+      // Lightly poll player count via silent RCON every 20 seconds when healthy
       let playersOnline = this.playerCache.get(server.id)?.online ?? 0;
       const cached = this.playerCache.get(server.id);
-      if (status === 'online' && (!cached || Date.now() - cached.checkedAt > 20_000)) {
+      if (status === 'online' && !this.stoppingServers.has(server.id) && (!cached || Date.now() - cached.checkedAt > 20_000)) {
         this.playerCache.set(server.id, {online: playersOnline, max: maxPlayers, checkedAt: Date.now()});
-        this.executeCommand(server, 'list')
+        this.executeCommand(server, 'list', true)
           .then((res) => {
             const m = res.match(/There are (\d+) of a max of (\d+)/i);
             if (m) {
@@ -583,6 +674,16 @@ export class DockerRuntime implements ContainerRuntime {
       // ignore if sftp container is not running alongside panel
     }
   }
+
+  async isSftpContainerRunning(): Promise<boolean> {
+    try {
+      const c = this.docker.getContainer(config.sftpContainerName);
+      const info = await c.inspect();
+      return Boolean(info.State?.Running);
+    } catch {
+      return false;
+    }
+  }
 }
 
 /* ============================================================================
@@ -617,7 +718,7 @@ export class DemoRuntime implements ContainerRuntime {
     return {connected: true, error: null};
   }
 
-  async getHostSpecs(): Promise<{cpuCoresTotal: number; memoryTotalMb: number; hostCpuPercent: number; diskTotalMb: number; diskUsedMb: number}> {
+  async getHostSpecs(): Promise<HostSpecs> {
     const disk = getDiskStats();
     const totalMem = Math.max(16384, Math.floor(os.totalmem() / (1024 * 1024)));
     const cores = Math.max(8, os.cpus().length);
@@ -625,6 +726,9 @@ export class DemoRuntime implements ContainerRuntime {
       cpuCoresTotal: cores,
       memoryTotalMb: totalMem,
       hostCpuPercent: Math.round((14 + Math.random() * 12) * 10) / 10,
+      dockerOs: 'DEMO_MODE',
+      isWsl: false,
+      hostSpecsSource: 'demo',
       ...disk,
     };
   }
@@ -871,6 +975,10 @@ export class DemoRuntime implements ContainerRuntime {
   async restartSftpContainer(): Promise<void> {
     // no-op in demo mode
   }
+
+  async isSftpContainerRunning(): Promise<boolean> {
+    return false;
+  }
 }
 
 export function createRuntime(): ContainerRuntime {
@@ -886,6 +994,9 @@ export async function buildHostResources(runtime: ContainerRuntime, servers: {me
     dockerConnected: dockerStatus.connected,
     dockerError: dockerStatus.error,
     demoMode: runtime.isDemo,
+    dockerOs: specs.dockerOs,
+    isWsl: specs.isWsl,
+    hostSpecsSource: specs.hostSpecsSource,
     cpuCoresTotal: specs.cpuCoresTotal,
     memoryTotalMb: specs.memoryTotalMb,
     memoryAllocatedMb,

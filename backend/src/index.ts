@@ -8,18 +8,35 @@ import {config} from './config.js';
 import {findUserById, getServerById, listServers, seedAdminFromEnv} from './db.js';
 import {parseCookies, requireCsrfProtection, verifySessionToken} from './middleware/auth.js';
 import {createApiRouter} from './routes/api.js';
+import {startBackupScheduler} from './services/backups.js';
 import {buildHostResources, createRuntime, type LogStreamHandle} from './services/runtime.js';
 import {syncSftpUsersFile} from './services/sftp.js';
-import {sanitizeCommand, sanitizeId} from './utils/security.js';
+import {isOriginAllowedForHost, sanitizeCommand, sanitizeId} from './utils/security.js';
 
 export async function startServer(): Promise<void> {
   seedAdminFromEnv();
   const runtime = createRuntime();
   await runtime.init();
   await syncSftpUsersFile(runtime);
+  startBackupScheduler(runtime);
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Baseline HTTP security headers (iframe-compatible; omits X-Frame-Options)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    const scriptSrc = config.isProduction ? "script-src 'self'" : "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'self'; ${scriptSrc}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'self'; object-src 'none'`
+    );
+    next();
+  });
+
   app.use(express.json({limit: '4mb'}));
   app.use(cookieParser());
   app.use('/api', requireCsrfProtection);
@@ -27,14 +44,23 @@ export async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
     path: '/socket.io',
-    cors: {
-      origin: (origin, cb) => cb(null, origin || true),
-      credentials: true,
+    allowRequest: (req, callback) => {
+      const origin = req.headers.origin;
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      callback(null, isOriginAllowedForHost(origin, req.headers));
     },
   });
 
-  // Authenticate Socket.IO connections via httpOnly cookie
+  // Authenticate Socket.IO connections via httpOnly cookie & same-origin check
   io.use((socket, next) => {
+    const origin = socket.handshake.headers.origin;
+    if (origin && !isOriginAllowedForHost(origin, socket.handshake.headers)) {
+      next(new Error('Invalid origin'));
+      return;
+    }
     const cookies = parseCookies(socket.handshake.headers.cookie);
     const token = cookies[config.cookieName];
     if (!token) {
@@ -42,8 +68,9 @@ export async function startServer(): Promise<void> {
       return;
     }
     const payload = verifySessionToken(token);
-    if (!payload || !findUserById(payload.sub)) {
-      next(new Error('Invalid session'));
+    const dbUser = payload ? findUserById(payload.sub) : undefined;
+    if (!payload || !dbUser || dbUser.token_version !== payload.tv) {
+      next(new Error('Invalid or expired session'));
       return;
     }
     socket.data.user = payload;
@@ -84,6 +111,7 @@ export async function startServer(): Promise<void> {
 
   io.on('connection', (socket) => {
     const joinedRooms = new Set<string>();
+    const commandHits: number[] = [];
 
     socket.on('console:join', async (rawId: string) => {
       const serverId = sanitizeId(String(rawId || ''));
@@ -112,6 +140,23 @@ export async function startServer(): Promise<void> {
 
     socket.on('console:command', async (payload: {serverId?: string; command?: string}, ack?: (res: {ok: boolean; error?: string; output?: string}) => void) => {
       try {
+        const userPayload = socket.data.user as {sub: string; tv: number} | undefined;
+        const dbUser = userPayload ? findUserById(userPayload.sub) : undefined;
+        if (!userPayload || !dbUser || dbUser.token_version !== userPayload.tv) {
+          ack?.({ok: false, error: 'Session expired. Please sign in again.'});
+          socket.disconnect(true);
+          return;
+        }
+        const now = Date.now();
+        while (commandHits.length > 0 && now - commandHits[0] > 10_000) {
+          commandHits.shift();
+        }
+        if (commandHits.length >= 20) {
+          ack?.({ok: false, error: 'Command rate limit exceeded. Please wait a moment.'});
+          return;
+        }
+        commandHits.push(now);
+
         const serverId = sanitizeId(String(payload?.serverId || ''));
         const server = getServerById(serverId);
         if (!server) {

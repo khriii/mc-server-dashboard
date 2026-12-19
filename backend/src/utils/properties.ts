@@ -3,7 +3,7 @@ export interface ParsedProperties {
   entries: Record<string, string>;
 }
 
-export const DEFAULT_SERVER_PROPERTIES = (motd: string, port: number): string => [
+export const DEFAULT_SERVER_PROPERTIES = (motd: string, port: number, rconPassword?: string): string => [
   '#Minecraft server properties',
   `#Managed by McServerDashboard`,
   `motd=${motd.replace(/[\r\n]/g, ' ')}`,
@@ -31,6 +31,7 @@ export const DEFAULT_SERVER_PROPERTIES = (motd: string, port: number): string =>
   'spawn-npcs=true',
   'enable-rcon=true',
   'rcon.port=25575',
+  ...(rconPassword ? [`rcon.password=${rconPassword}`] : []),
   'broadcast-rcon-to-ops=true',
   'max-world-size=29999984',
   '',
@@ -54,8 +55,15 @@ export function parseProperties(raw: string): Record<string, string> {
 export function updateProperties(raw: string, updates: Record<string, string | number | boolean>): string {
   const lines = raw.split(/\r?\n/);
   const remaining = new Map<string, string>();
-  for (const [key, val] of Object.entries(updates)) {
-    remaining.set(key, String(val).replace(/[\r\n]/g, ' '));
+  for (const [rawKey, val] of Object.entries(updates)) {
+    if (/[\r\n\0=:\s]/.test(rawKey)) {
+      continue;
+    }
+    const key = rawKey.trim();
+    if (!key || key.startsWith('#') || key.startsWith('!')) {
+      continue;
+    }
+    remaining.set(key, String(val).replace(/[\r\n\0]/g, ' '));
   }
 
   const output = lines.map((line) => {

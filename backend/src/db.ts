@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import {config} from './config.js';
-import type {BackupRecord, ServerRecord, ServerType, UserRecord, UserRole} from './types.js';
+import type {BackupRecord, BackupSettings, ServerRecord, ServerType, UserRecord, UserRole} from './types.js';
 import {decryptValue, encryptValue, hashPassword} from './utils/security.js';
 
 const db = new Database(config.dbPath);
@@ -14,6 +14,7 @@ db.exec(`
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin',
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
 
@@ -48,13 +49,32 @@ db.exec(`
     created_at TEXT NOT NULL,
     FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS backup_settings (
+    server_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    interval_hours INTEGER NOT NULL DEFAULT 24,
+    max_backups INTEGER NOT NULL DEFAULT 5,
+    exclude_logs INTEGER NOT NULL DEFAULT 1,
+    save_before_backup INTEGER NOT NULL DEFAULT 1,
+    last_backup_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+  );
 `);
+
+// Safe schema migration for existing databases created before token_version
+const userColumns = db.prepare('PRAGMA table_info(users)').all() as Array<{name: string}>;
+if (!userColumns.some((c) => c.name === 'token_version')) {
+  db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
+}
 
 export interface DbUserRow {
   id: string;
   username: string;
   password_hash: string;
   role: UserRole;
+  token_version: number;
   created_at: string;
 }
 
@@ -87,6 +107,17 @@ interface DbBackupRow {
   filename: string;
   size_bytes: number;
   created_at: string;
+}
+
+interface DbBackupSettingsRow {
+  server_id: string;
+  enabled: number;
+  interval_hours: number;
+  max_backups: number;
+  exclude_logs: number;
+  save_before_backup: number;
+  last_backup_at: string | null;
+  updated_at: string;
 }
 
 function mapUser(row: DbUserRow): UserRecord {
@@ -133,6 +164,19 @@ function mapBackup(row: DbBackupRow): BackupRecord {
   };
 }
 
+function mapBackupSettings(row: DbBackupSettingsRow): BackupSettings {
+  return {
+    serverId: row.server_id,
+    enabled: Boolean(row.enabled),
+    intervalHours: row.interval_hours,
+    maxBackups: row.max_backups,
+    excludeLogs: Boolean(row.exclude_logs),
+    saveBeforeBackup: Boolean(row.save_before_backup),
+    lastBackupAt: row.last_backup_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export function seedAdminFromEnv(): void {
   if (!config.adminUser || !config.adminPassword) {
     return;
@@ -172,14 +216,25 @@ export function createUser(username: string, password: string, role: UserRole = 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   db.prepare(
-    'INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)'
+    'INSERT INTO users (id, username, password_hash, role, token_version, created_at) VALUES (?, ?, ?, ?, 0, ?)'
   ).run(id, username, hashPassword(password), role, now);
   return {id, username, role, createdAt: now};
 }
 
-export function updateUserPassword(id: string, newPassword: string): boolean {
-  const res = db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), id);
-  return res.changes > 0;
+export const claimInitialAdmin = db.transaction((username: string, password: string): UserRecord | null => {
+  if (!needsInitialSetup()) {
+    return null;
+  }
+  return createUser(username, password, 'admin');
+});
+
+export function updateUserPassword(id: string, newPassword: string): number | null {
+  const res = db
+    .prepare('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?')
+    .run(hashPassword(newPassword), id);
+  if (res.changes === 0) return null;
+  const updated = findUserById(id);
+  return updated ? updated.token_version : null;
 }
 
 export function deleteUser(id: string): boolean {
@@ -311,6 +366,59 @@ export function insertBackup(backup: BackupRecord): BackupRecord {
 export function deleteBackupRow(id: string): boolean {
   const res = db.prepare('DELETE FROM backups WHERE id = ?').run(id);
   return res.changes > 0;
+}
+
+export function getBackupSettings(serverId: string): BackupSettings {
+  const row = db
+    .prepare('SELECT * FROM backup_settings WHERE server_id = ?')
+    .get(serverId) as DbBackupSettingsRow | undefined;
+  if (row) return mapBackupSettings(row);
+  return {
+    serverId,
+    enabled: false,
+    intervalHours: 24,
+    maxBackups: 5,
+    excludeLogs: true,
+    saveBeforeBackup: true,
+    lastBackupAt: null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function upsertBackupSettings(
+  serverId: string,
+  patch: Partial<Pick<BackupSettings, 'enabled' | 'intervalHours' | 'maxBackups' | 'excludeLogs' | 'saveBeforeBackup' | 'lastBackupAt'>>
+): BackupSettings {
+  const current = getBackupSettings(serverId);
+  const next: BackupSettings = {
+    ...current,
+    ...patch,
+    serverId,
+    updatedAt: new Date().toISOString(),
+  };
+  db.prepare(`
+    INSERT INTO backup_settings (
+      server_id, enabled, interval_hours, max_backups, exclude_logs, save_before_backup, last_backup_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(server_id) DO UPDATE SET
+      enabled = excluded.enabled,
+      interval_hours = excluded.interval_hours,
+      max_backups = excluded.max_backups,
+      exclude_logs = excluded.exclude_logs,
+      save_before_backup = excluded.save_before_backup,
+      last_backup_at = excluded.last_backup_at,
+      updated_at = excluded.updated_at
+  `).run(
+    next.serverId,
+    next.enabled ? 1 : 0,
+    next.intervalHours,
+    next.maxBackups,
+    next.excludeLogs ? 1 : 0,
+    next.saveBeforeBackup ? 1 : 0,
+    next.lastBackupAt,
+    next.updatedAt
+  );
+  return next;
 }
 
 export {db};

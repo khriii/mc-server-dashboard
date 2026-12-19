@@ -1,19 +1,21 @@
 import {
   AlertCircle,
   Archive,
-  Box,
-  Copy,
+  Check,
+  ChevronDown,
   FolderOpen,
   LayoutDashboard,
   LogOut,
   Menu,
+  Play,
   Plus,
+  Search,
   Settings,
   Sliders,
   Terminal,
   X,
 } from 'lucide-react';
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {io, type Socket} from 'socket.io-client';
 import {AuthScreen} from './components/AuthScreen';
 import {BackupsView} from './components/BackupsView';
@@ -23,11 +25,11 @@ import {CreateServerWizard} from './components/CreateServerWizard';
 import {DashboardView} from './components/DashboardView';
 import {FileManagerView} from './components/FileManagerView';
 import {ServerConfigView} from './components/ServerConfigView';
-import {ServerTypeIcon} from './components/ServerTypeIcon';
+import {formatServerTypeLabel, ServerTypeIcon} from './components/ServerTypeIcon';
 import {SettingsView} from './components/SettingsView';
 import {useToast} from './components/ToastProvider';
 import {getMessages} from './i18n';
-import {apiRequest, ApiError, copyToClipboard} from './lib/api';
+import {apiRequest, ApiError} from './lib/api';
 import type {AuthUser, HostResources, NavPage, ServerMetrics, ServerStatus, ServerSummary} from './types';
 
 const NAV_SECTIONS: Array<{
@@ -69,6 +71,9 @@ export function App() {
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [serverMenuOpen, setServerMenuOpen] = useState(false);
+  const [serverSearch, setServerSearch] = useState('');
+  const serverComboRef = useRef<HTMLDivElement>(null);
 
   const [servers, setServers] = useState<ServerSummary[]>([]);
   const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
@@ -80,6 +85,24 @@ export function App() {
   const [deleteConfirmServer, setDeleteConfirmServer] = useState<ServerSummary | null>(null);
   const [removeDataChecked, setRemoveDataChecked] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
+
+  useEffect(() => {
+    if (!serverMenuOpen) return;
+    function handleOutside(e: MouseEvent) {
+      if (serverComboRef.current && !serverComboRef.current.contains(e.target as Node)) {
+        setServerMenuOpen(false);
+      }
+    }
+    function handleEsc(e: KeyboardEvent) {
+      if (e.key === 'Escape') setServerMenuOpen(false);
+    }
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [serverMenuOpen]);
 
   const checkSession = useCallback(async () => {
     setAuthChecking(true);
@@ -242,19 +265,6 @@ export function App() {
     }
   }
 
-  async function handleUpdateMotd(serverId: string, motd: string) {
-    try {
-      const res = await apiRequest<{server: ServerSummary}>(`/api/servers/${serverId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({motd}),
-      });
-      setServers((prev) => prev.map((s) => (s.id === serverId ? res.server : s)));
-      notify('MOTD updated in server.properties', 'success');
-    } catch (err) {
-      notify(err instanceof ApiError ? err.message : 'Failed to update MOTD', 'error');
-    }
-  }
-
   async function handleLogout() {
     try {
       await apiRequest('/api/auth/logout', {method: 'POST'});
@@ -263,14 +273,6 @@ export function App() {
       setServers([]);
       setSelectedServerId(null);
     }
-  }
-
-  async function handleCopyBrandHost() {
-    const text = selectedServer
-      ? `${host?.publicHost || 'localhost'}:${selectedServer.port}`
-      : host?.publicHost || 'localhost';
-    const ok = await copyToClipboard(text);
-    notify(ok ? `Copied ${text}` : 'Could not copy', ok ? 'success' : 'error');
   }
 
   if (authChecking) {
@@ -350,7 +352,7 @@ export function App() {
     <div className="flex min-h-screen flex-col bg-[#181b22] text-slate-100">
       {/* Top Bar matching hello.lets.game */}
       <header className="sticky top-0 z-40 flex h-[64px] items-center justify-between gap-4 border-b border-[#2c313c] bg-[#262b36] px-4 md:px-6">
-        <div className="flex min-w-0 items-center gap-4">
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
           <button
             type="button"
             onClick={() => setMobileMenuOpen((v) => !v)}
@@ -360,61 +362,161 @@ export function App() {
             {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
           </button>
 
-          {/* Brand Pill + Copy Address */}
-          <div className="flex shrink-0 items-center rounded-xl border border-[#39404f]/80 bg-[#1e2129]">
+          {/* Custom Server Selector Combobox */}
+          <div ref={serverComboRef} className="relative">
             <button
               type="button"
-              onClick={() => setActivePage('dashboard')}
-              className="flex items-center gap-2.5 px-3 py-1.5 text-sm font-semibold text-white whitespace-nowrap"
+              onClick={() => {
+                setServerMenuOpen((v) => !v);
+                setServerSearch('');
+              }}
+              aria-haspopup="listbox"
+              aria-expanded={serverMenuOpen}
+              className="flex h-10 min-w-[190px] max-w-[290px] items-center justify-between gap-2.5 rounded-xl border border-[#39404f]/90 bg-[#1e2129] px-3 text-left transition-colors hover:border-[#4b5563]"
             >
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#22c55e]/20 text-[#22c55e]">
-                <Box size={14} strokeWidth={2.2} />
-              </span>
-              <span className="hidden sm:inline">{t.brand}</span>
+              {selectedServer ? (
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <ServerTypeIcon type={selectedServer.type} status={selectedServer.metrics.status} size="sm" showDot />
+                  <div className="min-w-0 leading-tight">
+                    <div className="truncate text-sm font-medium text-white">{selectedServer.name}</div>
+                    <div className="truncate font-mono text-[10px] text-slate-400">
+                      {formatServerTypeLabel(selectedServer.type)} · :{selectedServer.port}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <span className="text-sm text-slate-400">No servers yet</span>
+              )}
+              <ChevronDown
+                size={15}
+                className={`shrink-0 text-slate-400 transition-transform ${serverMenuOpen ? 'rotate-180' : ''}`}
+              />
             </button>
-            <button
-              type="button"
-              onClick={() => void handleCopyBrandHost()}
-              title="Copy active server address"
-              aria-label="Copy active server address"
-              className="border-l border-[#2c313c] px-2.5 py-2 text-slate-400 transition-colors hover:text-white"
-            >
-              <Copy size={14} />
-            </button>
+
+            {serverMenuOpen && (
+              <div
+                role="listbox"
+                aria-label="Select Minecraft server"
+                className="absolute top-full left-0 z-50 mt-2 w-[300px] overflow-hidden rounded-2xl border border-[#2c313c] bg-[#1e2129] shadow-2xl"
+              >
+                {servers.length > 3 && (
+                  <div className="border-b border-[#2c313c] p-2.5">
+                    <div className="relative">
+                      <Search size={14} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-slate-500" />
+                      <input
+                        type="text"
+                        autoFocus
+                        value={serverSearch}
+                        onChange={(e) => setServerSearch(e.target.value)}
+                        placeholder="Search servers..."
+                        className="w-full rounded-lg border border-[#2c313c] bg-[#14171e] py-1.5 pr-3 pl-8 text-xs text-white placeholder-slate-500 focus:border-[#3b82f6] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="max-h-72 overflow-y-auto p-1.5">
+                  {servers.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-xs text-slate-400">
+                      Create a server to get started.
+                    </div>
+                  ) : (
+                    (() => {
+                      const q = serverSearch.trim().toLowerCase();
+                      const matches = q
+                        ? servers.filter(
+                            (s) =>
+                              s.name.toLowerCase().includes(q) ||
+                              s.type.toLowerCase().includes(q) ||
+                              String(s.port).includes(q)
+                          )
+                        : servers;
+                      if (matches.length === 0) {
+                        return <div className="px-3 py-4 text-center text-xs text-slate-400">No matching servers.</div>;
+                      }
+                      return matches.map((srv) => {
+                        const isSelected = selectedServer?.id === srv.id;
+                        return (
+                          <button
+                            key={srv.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            onClick={() => {
+                              setSelectedServerId(srv.id);
+                              setServerMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left transition-colors ${
+                              isSelected ? 'bg-[#3b82f6]/15 text-white' : 'text-slate-200 hover:bg-[#232732]'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <ServerTypeIcon type={srv.type} status={srv.metrics.status} size="sm" showDot />
+                              <div className="min-w-0">
+                                <div className="truncate text-sm font-medium">{srv.name}</div>
+                                <div className="truncate font-mono text-[11px] text-slate-400">
+                                  {formatServerTypeLabel(srv.type)} {srv.version} · :{srv.port}
+                                </div>
+                              </div>
+                            </div>
+                            {isSelected && <Check size={15} className="shrink-0 text-[#3b82f6]" />}
+                          </button>
+                        );
+                      });
+                    })()
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Horizontal Server Tabs */}
-          <div className="hidden min-w-0 items-center gap-1.5 overflow-x-auto py-1 lg:flex">
-            {servers.map((srv) => {
-              const active = selectedServer?.id === srv.id;
-              return (
-                <button
-                  key={srv.id}
-                  type="button"
-                  onClick={() => setSelectedServerId(srv.id)}
-                  className={`flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-1.5 text-sm font-medium transition-colors whitespace-nowrap ${
-                    active
-                      ? 'bg-[#1e2129] text-white'
-                      : 'text-slate-300 hover:bg-[#1e2129]/60 hover:text-white'
-                  }`}
-                >
-                  <ServerTypeIcon type={srv.type} status={srv.metrics.status} size="sm" showDot />
-                  <span className="max-w-[140px] truncate">{srv.name}</span>
-                </button>
-              );
-            })}
-          </div>
+          {/* Fast Start Button */}
+          {selectedServer && (
+            <button
+              type="button"
+              disabled={
+                selectedServer.metrics.status === 'online' ||
+                selectedServer.metrics.status === 'starting' ||
+                selectedServer.metrics.status === 'stopping'
+              }
+              onClick={() => void executeLifecycle(selectedServer.id, 'start')}
+              title={
+                selectedServer.metrics.status === 'online'
+                  ? 'Server is running'
+                  : selectedServer.metrics.status === 'starting'
+                    ? 'Server is starting...'
+                    : selectedServer.metrics.status === 'stopping'
+                      ? 'Server is stopping...'
+                      : `Start ${selectedServer.name}`
+              }
+              aria-label={`Start ${selectedServer.name}`}
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-[#22c55e]/35 bg-[#22c55e]/15 px-3 text-xs font-semibold text-[#4ade80] transition-colors hover:bg-[#22c55e]/25 disabled:cursor-not-allowed disabled:border-[#39404f] disabled:bg-[#1e2129] disabled:text-slate-500 whitespace-nowrap"
+            >
+              <Play size={14} className="shrink-0" />
+              <span className="hidden sm:inline">
+                {selectedServer.metrics.status === 'online'
+                  ? 'Running'
+                  : selectedServer.metrics.status === 'starting'
+                    ? 'Starting'
+                    : selectedServer.metrics.status === 'stopping'
+                      ? 'Stopping'
+                      : 'Start'}
+              </span>
+            </button>
+          )}
         </div>
 
         {/* Right Primary CTA */}
-        <button
-          type="button"
-          onClick={() => setWizardOpen(true)}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#16a34a] whitespace-nowrap"
-        >
-          <Plus size={16} strokeWidth={2.4} />
-          <span>{t.createServer}</span>
-        </button>
+        {user.role === 'admin' && (
+          <button
+            type="button"
+            onClick={() => setWizardOpen(true)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#16a34a] whitespace-nowrap"
+          >
+            <Plus size={16} strokeWidth={2.4} />
+            <span>{t.createServer}</span>
+          </button>
+        )}
       </header>
 
       {/* Body layout: borderless left sidebar + main viewport */}
@@ -435,29 +537,6 @@ export function App() {
         {/* Main Content */}
         <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-8">
           <div className="mx-auto max-w-[1360px] space-y-5">
-            {/* Compact mobile server selector */}
-            {servers.length > 0 && (
-              <div className="flex items-center gap-2 overflow-x-auto pb-1 lg:hidden">
-                {servers.map((srv) => {
-                  const active = selectedServer?.id === srv.id;
-                  return (
-                    <button
-                      key={srv.id}
-                      type="button"
-                      onClick={() => setSelectedServerId(srv.id)}
-                      className={`inline-flex shrink-0 items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                        active
-                          ? 'border-[#3b82f6]/50 bg-[#1e2129] text-white'
-                          : 'border-[#2c313c] bg-[#1e2129]/60 text-slate-300'
-                      }`}
-                    >
-                      <ServerTypeIcon type={srv.type} status={srv.metrics.status} size="sm" showDot />
-                      <span>{srv.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
 
             {/* Runtime notices */}
             {!dockerConnected && !demoMode && (
@@ -492,7 +571,6 @@ export function App() {
                   setRemoveDataChecked(false);
                   setDeleteConfirmServer(srv);
                 }}
-                onUpdateMotd={handleUpdateMotd}
                 onRefresh={() => void fetchAll()}
               />
             )}

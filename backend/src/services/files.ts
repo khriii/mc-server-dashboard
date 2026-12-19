@@ -6,6 +6,10 @@ import {config} from '../config.js';
 import type {FileEntry, ServerType} from '../types.js';
 import {detectJavaRuntime, resolveSafePath} from '../utils/security.js';
 
+const MAX_ZIP_ENTRIES = 50_000;
+const MAX_ZIP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+const MAX_MANIFEST_BYTES = 1024 * 1024; // 1 MB
+
 export async function calculateDirectorySizeBytes(dirPath: string): Promise<number> {
   let total = 0;
   try {
@@ -38,20 +42,46 @@ export function listDirectory(baseDir: string, relativePath = ''): FileEntry[] {
   if (!stat.isDirectory()) {
     throw new Error('Requested path is not a directory');
   }
+  const canonicalBase = fs.realpathSync(path.resolve(baseDir));
   const entries = fs.readdirSync(targetDir, {withFileTypes: true});
-  const results: FileEntry[] = entries.map((entry) => {
+  const results: FileEntry[] = [];
+  for (const entry of entries) {
     const fullPath = path.join(targetDir, entry.name);
-    const entryStat = fs.statSync(fullPath);
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (lstat.isSymbolicLink()) {
+      try {
+        const realTarget = fs.realpathSync(fullPath);
+        if (realTarget !== canonicalBase && !realTarget.startsWith(canonicalBase + path.sep)) {
+          continue; // skip symlinks escaping the server directory
+        }
+      } catch {
+        continue; // skip broken symlinks
+      }
+    }
+    let entryStat = lstat;
+    if (lstat.isSymbolicLink()) {
+      try {
+        entryStat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+    }
+    const isDir = entryStat.isDirectory();
     const relPath = path.relative(baseDir, fullPath).replace(/\\/g, '/');
-    return {
+    results.push({
       name: entry.name,
       path: relPath,
-      isDirectory: entry.isDirectory(),
-      size: entry.isDirectory() ? 0 : entryStat.size,
+      isDirectory: isDir,
+      size: isDir ? 0 : entryStat.size,
       modifiedAt: entryStat.mtime.toISOString(),
-      extension: entry.isDirectory() ? '' : path.extname(entry.name).toLowerCase(),
-    };
-  });
+      extension: isDir ? '' : path.extname(entry.name).toLowerCase(),
+    });
+  }
 
   results.sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
@@ -62,27 +92,47 @@ export function listDirectory(baseDir: string, relativePath = ''): FileEntry[] {
 }
 
 /**
- * Safe zip extraction preventing zip-slip path traversal.
+ * Safe zip extraction preventing zip-slip path traversal, symlink entries,
+ * and oversized decompression (zip-bomb protection).
  */
 export function extractZipSafely(zipPath: string, destinationDir: string): number {
   const resolvedDest = path.resolve(destinationDir);
   fs.mkdirSync(resolvedDest, {recursive: true});
   const zip = new AdmZip(zipPath);
   const entries = zip.getEntries();
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`Archive contains too many entries (max ${MAX_ZIP_ENTRIES})`);
+  }
+
   let extracted = 0;
+  let totalBytes = 0;
 
   for (const entry of entries) {
     const entryName = entry.entryName.replace(/\\/g, '/');
     if (entryName.includes('\0')) continue;
-    const targetPath = path.resolve(resolvedDest, entryName);
-    if (targetPath !== resolvedDest && !targetPath.startsWith(resolvedDest + path.sep)) {
-      throw new Error(`Blocked unsafe archive entry: ${entryName}`);
+    // Block POSIX symlink archive entries (check both header.attr and attr)
+    const externalAttr = (entry.header?.attr || entry.attr || 0) >>> 0;
+    const unixMode = (externalAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      throw new Error(`Blocked unsafe symlink archive entry: ${entryName}`);
     }
+    const targetPath = resolveSafePath(resolvedDest, entryName);
     if (entry.isDirectory) {
       fs.mkdirSync(targetPath, {recursive: true});
     } else {
+      const declaredSize = entry.header?.size || 0;
+      if (totalBytes + declaredSize > MAX_ZIP_TOTAL_BYTES) {
+        throw new Error('Archive exceeds maximum allowed extracted size (2 GB)');
+      }
+      const data = entry.getData();
+      totalBytes += data.length;
+      if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+        throw new Error('Archive exceeds maximum allowed extracted size (2 GB)');
+      }
       fs.mkdirSync(path.dirname(targetPath), {recursive: true});
-      fs.writeFileSync(targetPath, entry.getData());
+      // Re-verify after ensuring parent dirs exist
+      const safeTarget = resolveSafePath(resolvedDest, entryName);
+      fs.writeFileSync(safeTarget, data);
       extracted++;
     }
   }
@@ -97,6 +147,7 @@ export interface ModpackMetadata {
   version: string | null;
   javaTag: string | null;
   javaLabel: string | null;
+  warning?: string | null;
   extractedFiles: number;
 }
 
@@ -111,10 +162,15 @@ export function inspectModpackZip(zipPath: string): Omit<ModpackMetadata, 'extra
       return n === 'manifest.json' || n.endsWith('/manifest.json');
     });
     if (!manifestEntry) {
-      return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null};
+      return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null, warning: null};
     }
 
-    const parsed = JSON.parse(manifestEntry.getData().toString('utf8')) as {
+    const rawManifest = manifestEntry.getData();
+    if (rawManifest.length > MAX_MANIFEST_BYTES) {
+      return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null, warning: null};
+    }
+
+    const parsed = JSON.parse(rawManifest.toString('utf8')) as {
       name?: string;
       minecraft?: {
         version?: string;
@@ -126,27 +182,78 @@ export function inspectModpackZip(zipPath: string): Omit<ModpackMetadata, 'extra
     const loaderList = parsed.minecraft?.modLoaders || [];
     const primaryLoader = loaderList.find((l) => l.primary) || loaderList[0];
     let detectedType: ServerType | null = null;
+    let warning: string | null = null;
     if (primaryLoader?.id) {
       const lower = primaryLoader.id.toLowerCase();
-      if (lower.includes('fabric')) detectedType = 'FABRIC';
-      else if (lower.includes('forge') || lower.includes('neoforge')) detectedType = 'FORGE';
+      if (lower.includes('fabric')) {
+        detectedType = 'FABRIC';
+      } else if (lower.includes('neoforge')) {
+        detectedType = null;
+        warning = 'NeoForge modpack detected. NeoForge is not directly supported by Paper/Vanilla/Fabric/Forge — do not launch it as Forge.';
+      } else if (lower.includes('forge')) {
+        detectedType = 'FORGE';
+      }
     }
 
     const java = mcVersion ? detectJavaRuntime(mcVersion) : null;
     return {
-      detected: Boolean(mcVersion || detectedType),
+      detected: Boolean(mcVersion || detectedType || warning),
       name: parsed.name || null,
       type: detectedType,
       version: mcVersion,
       javaTag: java?.javaTag || null,
       javaLabel: java?.javaLabel || null,
+      warning,
     };
   } catch {
-    return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null};
+    return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null, warning: null};
   }
 }
 
-export async function createZipBackup(sourceDir: string, serverId: string, filename: string): Promise<{filepath: string; sizeBytes: number}> {
+export interface CreateBackupOptions {
+  excludeLogs?: boolean;
+}
+
+function appendDirectoryToArchive(
+  archive: ZipArchive,
+  baseDir: string,
+  currentDir: string,
+  options: CreateBackupOptions
+): void {
+  const entries = fs.readdirSync(currentDir, {withFileTypes: true});
+  for (const entry of entries) {
+    const fullPath = path.join(currentDir, entry.name);
+    const relPath = path.relative(baseDir, fullPath).replace(/\\/g, '/');
+    if (options.excludeLogs && (relPath === 'logs' || relPath.startsWith('logs/'))) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      appendDirectoryToArchive(archive, baseDir, fullPath, options);
+    } else if (entry.isFile()) {
+      archive.file(fullPath, {name: relPath});
+    }
+  }
+}
+
+export function clearDirectoryContents(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  if (!fs.existsSync(resolved)) {
+    fs.mkdirSync(resolved, {recursive: true});
+    return;
+  }
+  const entries = fs.readdirSync(resolved);
+  for (const entry of entries) {
+    const target = path.join(resolved, entry);
+    fs.rmSync(target, {recursive: true, force: true});
+  }
+}
+
+export async function createZipBackup(
+  sourceDir: string,
+  serverId: string,
+  filename: string,
+  options: CreateBackupOptions = {}
+): Promise<{filepath: string; sizeBytes: number}> {
   const serverBackupDir = path.join(config.backupsDir, serverId);
   fs.mkdirSync(serverBackupDir, {recursive: true});
   const filepath = resolveSafePath(serverBackupDir, filename);
@@ -160,7 +267,11 @@ export async function createZipBackup(sourceDir: string, serverId: string, filen
     archive.on('error', (err: Error) => reject(err));
 
     archive.pipe(output);
-    archive.directory(sourceDir, false);
+    if (options.excludeLogs) {
+      appendDirectoryToArchive(archive, sourceDir, sourceDir, options);
+    } else {
+      archive.directory(sourceDir, false);
+    }
     archive.finalize().catch(reject);
   });
 

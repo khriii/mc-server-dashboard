@@ -42,6 +42,7 @@ interface ModpackState {
   type: ServerType | null;
   version: string | null;
   javaLabel: string | null;
+  warning?: string | null;
 }
 
 export function CreateServerWizard({open, host, onClose, onCreated}: CreateServerWizardProps) {
@@ -60,30 +61,42 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
   const [modpack, setModpack] = useState<ModpackState | null>(null);
   const [uploadingModpack, setUploadingModpack] = useState(false);
 
-  const maxRam = Math.max(2048, host?.memoryTotalMb ?? 8192);
-  const maxCpu = Math.max(1, host?.cpuCoresTotal ?? 4);
-  const allocatedRam = host?.memoryAllocatedMb ?? 0;
+  const [liveHost, setLiveHost] = useState<HostResources | null>(host);
+  const effectiveHost = liveHost ?? host;
+  const maxRam = Math.max(1024, effectiveHost?.memoryTotalMb ?? 8192);
+  const maxCpu = Math.max(0.5, effectiveHost?.cpuCoresTotal ?? 4);
+  const allocatedRam = effectiveHost?.memoryAllocatedMb ?? 0;
 
   const [memoryMb, setMemoryMb] = useState(2048);
   const [cpuCores, setCpuCores] = useState(2.0);
   const [autoPort, setAutoPort] = useState(true);
-  const [suggestedPort, setSuggestedPort] = useState(host?.portRangeStart ?? 25565);
-  const [manualPort, setManualPort] = useState(String(host?.portRangeStart ?? 25565));
+  const [suggestedPort, setSuggestedPort] = useState(effectiveHost?.portRangeStart ?? 25565);
+  const [manualPort, setManualPort] = useState(String(effectiveHost?.portRangeStart ?? 25565));
   const [portCheck, setPortCheck] = useState<PortCheckResult | null>(null);
   const [checkingPort, setCheckingPort] = useState(false);
 
   const [acceptEula, setAcceptEula] = useState(false);
   const [launching, setLaunching] = useState(false);
 
-  // Reset on open
+  // Sync live host specs when wizard opens so limits never stay on stale fallbacks
   useEffect(() => {
     if (!open) return;
     setStep(1);
     setAcceptEula(false);
     setModpack(null);
     setPortCheck(null);
-    setMemoryMb(Math.min(2048, maxRam));
-    setCpuCores(Math.min(2, maxCpu));
+    setLiveHost(host);
+    setMemoryMb(Math.min(2048, host?.memoryTotalMb ?? 2048));
+    setCpuCores(Math.min(2, host?.cpuCoresTotal ?? 2));
+    apiRequest<HostResources>('/api/host/resources')
+      .then((res) => {
+        setLiveHost(res);
+        setMemoryMb((prev) => Math.min(prev, res.memoryTotalMb));
+        setCpuCores((prev) => Math.min(prev, res.cpuCoresTotal));
+      })
+      .catch(() => {
+        // fallback to prop
+      });
     apiRequest<{port: number}>('/api/ports/next')
       .then((res) => {
         setSuggestedPort(res.port);
@@ -92,7 +105,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
       .catch(() => {
         // ignore fallback
       });
-  }, [open, maxRam, maxCpu]);
+  }, [open]);
 
   // Fetch versions dynamically when type changes
   useEffect(() => {
@@ -146,7 +159,11 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
         if (data.type) setType(data.type);
         if (data.version) setVersion(data.version);
         if (data.name) setName(data.name);
-        notify(`Modpack detected: ${data.type || type} ${data.version || version}`, 'success');
+        if (data.warning) {
+          notify(data.warning, 'warning');
+        } else {
+          notify(`Modpack detected: ${data.type || type} ${data.version || version}`, 'success');
+        }
       } else {
         notify('Modpack uploaded. No manifest.json found — select software and version manually.', 'info');
       }
@@ -333,8 +350,10 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-xs font-medium text-slate-300">Server Software</span>
-                  {modpack?.detected && (
-                    <span className="text-xs text-[#eab308]">Locked from modpack manifest.json</span>
+                  {modpack?.detected && (modpack.type || modpack.warning) && (
+                    <span className="text-xs text-[#eab308]">
+                      {modpack.type ? 'Locked from modpack manifest.json' : 'Unsupported loader detected'}
+                    </span>
                   )}
                 </div>
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -431,10 +450,12 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
                       <Archive size={19} className="shrink-0 text-[#22c55e]" />
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium text-white">{modpack.filename}</p>
-                        <p className="text-xs text-slate-400">
-                          {modpack.detected
-                            ? `Detected ${modpack.type || 'Custom'} ${modpack.version || ''} from manifest.json`
-                            : 'Ready to extract into server directory'}
+                        <p className={`text-xs ${modpack.warning ? 'text-amber-300' : 'text-slate-400'}`}>
+                          {modpack.warning
+                            ? modpack.warning
+                            : modpack.detected
+                              ? `Detected ${modpack.type || 'Custom'} ${modpack.version || ''} from manifest.json`
+                              : 'Ready to extract into server directory'}
                         </p>
                       </div>
                     </div>
@@ -494,13 +515,22 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
                 <div className="mt-2 flex items-center justify-between text-xs text-slate-500 tabular-nums">
                   <span>1024 MB</span>
                   <span>Already allocated: {formatMb(allocatedRam)}</span>
-                  <span>Host max: {formatMb(maxRam)}</span>
+                  <span>Docker max: {formatMb(maxRam)}</span>
                 </div>
+                {effectiveHost?.isWsl && (
+                  <div className="mt-3 rounded-xl border border-[#3b82f6]/30 bg-[#3b82f6]/10 px-3.5 py-2.5 text-xs leading-relaxed text-blue-200">
+                    <strong className="font-semibold text-white">Docker Desktop / WSL2 detected:</strong> WSL2 caps container RAM to 50% of Windows RAM by default (~8 GB on a 16 GB PC). To expose more RAM or CPUs to Docker, edit{' '}
+                    <code className="font-mono text-white">%UserProfile%\.wslconfig</code> (e.g.{' '}
+                    <code className="font-mono text-white">memory=12GB</code>,{' '}
+                    <code className="font-mono text-white">processors=12</code>) and run{' '}
+                    <code className="font-mono text-white">wsl --shutdown</code>.
+                  </div>
+                )}
                 {willOvercommit && (
                   <div className="mt-3 flex items-center gap-2 rounded-xl border border-[#eab308]/35 bg-[#eab308]/10 px-3.5 py-2 text-xs text-amber-200">
                     <AlertTriangle size={15} className="shrink-0 text-[#eab308]" />
                     <span>
-                      Total allocated RAM ({formatMb(allocatedRam + memoryMb)}) exceeds physical host RAM ({formatMb(maxRam)}).
+                      Total allocated RAM ({formatMb(allocatedRam + memoryMb)}) exceeds Docker available RAM ({formatMb(maxRam)}).
                     </span>
                   </div>
                 )}
