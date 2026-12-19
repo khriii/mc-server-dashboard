@@ -2,7 +2,7 @@
 FROM node:22-alpine AS frontend-builder
 WORKDIR /app
 COPY package.json package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+RUN if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts --no-audit --no-fund; fi
 COPY vite.config.ts tsconfig.json ./
 COPY frontend ./frontend
 RUN npm run build:frontend
@@ -10,9 +10,8 @@ RUN npm run build:frontend
 # Stage 2: Build backend (TypeScript -> JS)
 FROM node:22-alpine AS backend-builder
 WORKDIR /app
-RUN apk add --no-cache python3 make g++
 COPY package.json package-lock.json* ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+RUN if [ -f package-lock.json ]; then npm ci --ignore-scripts; else npm install --ignore-scripts --no-audit --no-fund; fi
 COPY backend ./backend
 RUN npm run build:backend
 
