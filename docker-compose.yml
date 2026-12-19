@@ -1,0 +1,57 @@
+services:
+  mcserverdashboard:
+    build: .
+    container_name: mcserverdashboard
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATA_DIR: ${DATA_DIR:-/srv/minecraft/servers}
+      DB_PATH: /app/data/mcserverdashboard.sqlite
+      BACKUPS_DIR: /app/data/backups
+      SFTP_USERS_FILE: /app/data/sftp/users.conf
+      SFTP_CONTAINER_NAME: mc-sftp
+      DOCKER_NETWORK: mcnet
+      DOCKER_SOCKET: /var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # IMPORTANT: Keep identical host and container path so sibling mc-server-<id>
+      # bind mounts resolve accurately via /var/run/docker.sock.
+      - ${DATA_DIR:-/srv/minecraft/servers}:${DATA_DIR:-/srv/minecraft/servers}
+      - panel_data:/app/data
+      - sftp_config:/app/data/sftp
+    networks:
+      - mcnet
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  sftp:
+    image: atmoz/sftp:latest
+    container_name: mc-sftp
+    restart: unless-stopped
+    ports:
+      - "${SFTP_PORT:-2222}:22"
+    volumes:
+      - sftp_config:/etc/sftp:ro
+      - ${DATA_DIR:-/srv/minecraft/servers}:/home
+    networks:
+      - mcnet
+    depends_on:
+      mcserverdashboard:
+        condition: service_healthy
+
+volumes:
+  panel_data:
+  sftp_config:
+
+networks:
+  mcnet:
+    name: mcnet
+    driver: bridge

@@ -1,0 +1,6 @@
+{
+  "name": "McServerDashboard",
+  "description": "Docker-based Minecraft server management panel with live console, metrics, file manager, SFTP credentials, config editor, and zip backups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

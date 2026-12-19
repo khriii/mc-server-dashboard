@@ -1,0 +1,8 @@
+node_modules
+dist
+data
+.git
+.gitignore
+.env
+*.log
+.DS_Store

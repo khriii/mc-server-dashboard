@@ -1,0 +1,124 @@
+export type ServerType = 'PAPER' | 'VANILLA' | 'FABRIC' | 'FORGE';
+export type ServerStatus = 'online' | 'starting' | 'stopping' | 'offline' | 'error';
+export type UserRole = 'admin' | 'user';
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  role: UserRole;
+  createdAt: string;
+}
+
+export interface ServerRecord {
+  id: string;
+  name: string;
+  type: ServerType;
+  version: string;
+  javaTag: string;
+  javaLabel: string;
+  motd: string;
+  port: number;
+  memoryMb: number;
+  cpuCores: number;
+  rconPassword: string;
+  containerId: string | null;
+  containerName: string;
+  restartPolicy: 'unless-stopped' | 'no';
+  modpackName: string | null;
+  dataDir: string;
+  sftpUser: string;
+  sftpPassword: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ServerMetrics {
+  status: ServerStatus;
+  cpuPercent: number;
+  memoryUsedMb: number;
+  memoryLimitMb: number;
+  memoryPercent: number;
+  diskUsedMb: number;
+  diskQuotaMb: number;
+  diskPercent: number;
+  playersOnline: number;
+  playersMax: number;
+  tps: number | null;
+  uptimeSeconds: number;
+}
+
+export interface ServerSummary {
+  id: string;
+  name: string;
+  type: ServerType;
+  version: string;
+  javaTag: string;
+  javaLabel: string;
+  motd: string;
+  port: number;
+  memoryMb: number;
+  cpuCores: number;
+  containerId: string | null;
+  containerName: string;
+  restartPolicy: 'unless-stopped' | 'no';
+  modpackName: string | null;
+  dataDir: string;
+  createdAt: string;
+  updatedAt: string;
+  metrics: ServerMetrics;
+}
+
+export interface HostResources {
+  dockerConnected: boolean;
+  dockerError: string | null;
+  demoMode: boolean;
+  cpuCoresTotal: number;
+  memoryTotalMb: number;
+  memoryAllocatedMb: number;
+  memoryAvailableMb: number;
+  hostCpuPercent: number;
+  diskTotalMb: number;
+  diskUsedMb: number;
+  publicHost: string;
+  sftpPort: number;
+  portRangeStart: number;
+  portRangeEnd: number;
+  dataDir: string;
+  serverCount: number;
+  runningCount: number;
+  totalPlayersOnline: number;
+}
+
+export interface BackupRecord {
+  id: string;
+  serverId: string;
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  size: number;
+  modifiedAt: string;
+  extension: string;
+}
+
+export interface VersionOption {
+  id: string;
+  label: string;
+  latest?: boolean;
+  recommended?: boolean;
+  javaTag: string;
+  javaLabel: string;
+}
+
+export interface LogLine {
+  id: string;
+  timestamp: string;
+  level: 'INFO' | 'WARN' | 'ERROR' | 'CHAT' | 'SYSTEM';
+  message: string;
+  raw: string;
+}

@@ -1,0 +1,682 @@
+import {
+  Archive,
+  ChevronRight,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  FileCode2,
+  FileText,
+  Folder,
+  FolderPlus,
+  KeyRound,
+  Pencil,
+  RefreshCw,
+  Save,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent} from 'react';
+import {formatBytes} from '../i18n';
+import {apiRequest, ApiError, copyToClipboard} from '../lib/api';
+import type {FileEntry, ServerSummary, SftpCredentials} from '../types';
+import {CodeEditor} from './CodeEditor';
+import {ConfirmModal} from './ConfirmModal';
+import {useToast} from './ToastProvider';
+
+interface FileManagerViewProps {
+  server: ServerSummary | null;
+}
+
+const EDITABLE_EXTENSIONS = new Set([
+  '.properties',
+  '.txt',
+  '.json',
+  '.yml',
+  '.yaml',
+  '.toml',
+  '.cfg',
+  '.conf',
+  '.log',
+  '.ini',
+  '.md',
+  '.sh',
+  '.xml',
+  '.csv',
+  '',
+]);
+
+function detectEditorLanguage(name: string): 'properties' | 'json' | 'yaml' | 'plain' {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.properties') || lower.endsWith('.cfg') || lower.endsWith('.conf')) return 'properties';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.yml') || lower.endsWith('.yaml')) return 'yaml';
+  return 'plain';
+}
+
+export function FileManagerView({server}: FileManagerViewProps) {
+  const {notify} = useToast();
+  const uploadRef = useRef<HTMLInputElement>(null);
+
+  const [currentPath, setCurrentPath] = useState('');
+  const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploading, setUploading] = useState(false);
+
+  const [sftp, setSftp] = useState<SftpCredentials | null>(null);
+  const [showSftpPass, setShowSftpPass] = useState(false);
+  const [rotatingSftp, setRotatingSftp] = useState(false);
+
+  const [editingFile, setEditingFile] = useState<{path: string; name: string; content: string} | null>(null);
+  const [savingFile, setSavingFile] = useState(false);
+
+  const [mkdirOpen, setMkdirOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renameTarget, setRenameTarget] = useState<FileEntry | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
+
+  const loadDirectory = useCallback(
+    async (relPath: string) => {
+      if (!server) return;
+      setLoading(true);
+      try {
+        const res = await apiRequest<{path: string; entries: FileEntry[]}>(
+          `/api/servers/${server.id}/files?path=${encodeURIComponent(relPath)}`
+        );
+        setCurrentPath(res.path);
+        setEntries(res.entries);
+      } catch (err) {
+        notify(err instanceof ApiError ? err.message : 'Failed to list directory', 'error');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [server, notify]
+  );
+
+  useEffect(() => {
+    setCurrentPath('');
+    setEditingFile(null);
+    setShowSftpPass(false);
+    if (!server) return;
+    void loadDirectory('');
+    apiRequest<SftpCredentials>(`/api/servers/${server.id}/sftp`)
+      .then((res) => setSftp(res))
+      .catch(() => setSftp(null));
+  }, [server?.id, loadDirectory]);
+
+  if (!server) {
+    return (
+      <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-12 text-center text-sm text-slate-400">
+        Select or create a server to browse its isolated files.
+      </div>
+    );
+  }
+
+  const breadcrumbs = currentPath ? currentPath.split('/').filter(Boolean) : [];
+
+  async function uploadFiles(fileList: FileList | File[]) {
+    if (!server || fileList.length === 0) return;
+    setUploading(true);
+    try {
+      const form = new FormData();
+      form.append('path', currentPath);
+      Array.from(fileList).forEach((f) => form.append('files', f));
+      await apiRequest(`/api/servers/${server.id}/files/upload`, {
+        method: 'POST',
+        body: form,
+      });
+      notify(`Uploaded ${fileList.length} file${fileList.length > 1 ? 's' : ''}`, 'success');
+      await loadDirectory(currentPath);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Upload failed', 'error');
+    } finally {
+      setUploading(false);
+      if (uploadRef.current) uploadRef.current.value = '';
+    }
+  }
+
+  function handleFileInput(e: ChangeEvent<HTMLInputElement>) {
+    if (e.target.files) void uploadFiles(e.target.files);
+  }
+
+  function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    setDragActive(false);
+    if (e.dataTransfer.files?.length) {
+      void uploadFiles(e.dataTransfer.files);
+    }
+  }
+
+  async function openFile(entry: FileEntry) {
+    if (!server) return;
+    if (entry.isDirectory) {
+      void loadDirectory(entry.path);
+      return;
+    }
+    if (!EDITABLE_EXTENSIONS.has(entry.extension)) {
+      window.location.href = `/api/servers/${server.id}/files/download?path=${encodeURIComponent(entry.path)}`;
+      return;
+    }
+    try {
+      const res = await apiRequest<{path: string; content: string}>(
+        `/api/servers/${server.id}/files/content?path=${encodeURIComponent(entry.path)}`
+      );
+      setEditingFile({path: res.path, name: entry.name, content: res.content});
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Could not open file', 'error');
+    }
+  }
+
+  async function saveEditedFile() {
+    if (!server || !editingFile) return;
+    setSavingFile(true);
+    try {
+      await apiRequest(`/api/servers/${server.id}/files/content`, {
+        method: 'PUT',
+        body: JSON.stringify({path: editingFile.path, content: editingFile.content}),
+      });
+      notify(`Saved ${editingFile.name}`, 'success');
+      setEditingFile(null);
+      await loadDirectory(currentPath);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Failed to save file', 'error');
+    } finally {
+      setSavingFile(false);
+    }
+  }
+
+  async function handleMkdir() {
+    if (!server || !newFolderName.trim()) return;
+    try {
+      await apiRequest(`/api/servers/${server.id}/files/mkdir`, {
+        method: 'POST',
+        body: JSON.stringify({path: currentPath, name: newFolderName.trim()}),
+      });
+      notify(`Folder "${newFolderName.trim()}" created`, 'success');
+      setMkdirOpen(false);
+      setNewFolderName('');
+      await loadDirectory(currentPath);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Could not create folder', 'error');
+    }
+  }
+
+  async function handleRename() {
+    if (!server || !renameTarget || !renameDraft.trim()) return;
+    try {
+      await apiRequest(`/api/servers/${server.id}/files/rename`, {
+        method: 'POST',
+        body: JSON.stringify({path: renameTarget.path, newName: renameDraft.trim()}),
+      });
+      notify(`Renamed to "${renameDraft.trim()}"`, 'success');
+      setRenameTarget(null);
+      await loadDirectory(currentPath);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Rename failed', 'error');
+    }
+  }
+
+  async function handleExtract(entry: FileEntry) {
+    if (!server) return;
+    try {
+      const res = await apiRequest<{extractedFiles: number}>(`/api/servers/${server.id}/files/extract`, {
+        method: 'POST',
+        body: JSON.stringify({path: entry.path}),
+      });
+      notify(`Extracted ${res.extractedFiles} files from ${entry.name}`, 'success');
+      await loadDirectory(currentPath);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Extraction failed', 'error');
+    }
+  }
+
+  async function handleDeleteConfirm() {
+    if (!server || !deleteTarget) return;
+    try {
+      await apiRequest(`/api/servers/${server.id}/files?path=${encodeURIComponent(deleteTarget.path)}`, {
+        method: 'DELETE',
+      });
+      notify(`Deleted ${deleteTarget.name}`, 'success');
+      setDeleteTarget(null);
+      await loadDirectory(currentPath);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Delete failed', 'error');
+    }
+  }
+
+  async function handleRegenerateSftp() {
+    if (!server) return;
+    setRotatingSftp(true);
+    try {
+      const creds = await apiRequest<SftpCredentials>(`/api/servers/${server.id}/sftp`, {method: 'POST'});
+      setSftp(creds);
+      setShowSftpPass(true);
+      notify('SFTP password regenerated and users.conf updated', 'success');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Failed to regenerate SFTP password', 'error');
+    } finally {
+      setRotatingSftp(false);
+    }
+  }
+
+  async function copy(val: string, label: string) {
+    const ok = await copyToClipboard(val);
+    notify(ok ? `${label} copied` : 'Could not copy', ok ? 'success' : 'error');
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-white">File Manager</h1>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Strictly confined to <span className="font-mono text-slate-300">{server.dataDir}</span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input ref={uploadRef} type="file" multiple onChange={handleFileInput} className="hidden" />
+          <button
+            type="button"
+            onClick={() => setMkdirOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#1e2129] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732]"
+          >
+            <FolderPlus size={14} /> New Folder
+          </button>
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => uploadRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#2563eb] disabled:opacity-50"
+          >
+            <Upload size={14} /> {uploading ? 'Uploading...' : 'Upload Files'}
+          </button>
+        </div>
+      </div>
+
+      {/* Prominent SFTP Connection Card */}
+      <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <KeyRound size={18} className="text-[#3b82f6]" />
+            <div>
+              <h2 className="text-sm font-semibold text-white">SFTP Connection</h2>
+              <p className="text-xs text-slate-400">Dedicated credentials scoped to this server folder</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={rotatingSftp}
+            onClick={() => void handleRegenerateSftp()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#181b22] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732] disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={rotatingSftp ? 'animate-spin' : ''} />
+            Regenerate Password
+          </button>
+        </div>
+
+        {sftp ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {[
+                {label: 'Host', value: sftp.host},
+                {label: 'Port', value: String(sftp.port)},
+                {label: 'Username', value: sftp.username},
+              ].map((item) => (
+                <div key={item.label} className="flex items-center justify-between gap-2 rounded-xl border border-[#2c313c] bg-[#14171e] px-3.5 py-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[11px] uppercase tracking-wider text-slate-500">{item.label}</div>
+                    <div className="mt-0.5 truncate font-mono text-xs text-white tabular-nums">{item.value}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copy(item.value, item.label)}
+                    aria-label={`Copy ${item.label}`}
+                    className="rounded p-1 text-slate-400 hover:bg-white/5 hover:text-white"
+                  >
+                    <Copy size={13} />
+                  </button>
+                </div>
+              ))}
+
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#2c313c] bg-[#14171e] px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[11px] uppercase tracking-wider text-slate-500">Password</div>
+                  <div className="mt-0.5 truncate font-mono text-xs text-white">
+                    {showSftpPass ? sftp.password : '••••••••••••••'}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowSftpPass((v) => !v)}
+                    aria-label={showSftpPass ? 'Hide password' : 'Show password'}
+                    className="rounded p-1 text-slate-400 hover:bg-white/5 hover:text-white"
+                  >
+                    {showSftpPass ? <EyeOff size={13} /> : <Eye size={13} />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void copy(sftp.password, 'SFTP password')}
+                    aria-label="Copy SFTP password"
+                    className="rounded p-1 text-slate-400 hover:bg-white/5 hover:text-white"
+                  >
+                    <Copy size={13} />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[#2c313c] bg-[#0c0f15] px-4 py-2.5">
+              <code className="truncate font-mono text-xs text-[#4ade80]">{sftp.command}</code>
+              <button
+                type="button"
+                onClick={() => void copy(sftp.command, 'SFTP command')}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#1e2129] px-2.5 py-1 text-xs text-slate-200 hover:bg-[#232732]"
+              >
+                <Copy size={12} /> Copy Command
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="text-xs text-slate-400">Loading SFTP credentials...</div>
+        )}
+      </div>
+
+      {/* File Browser Card */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragActive(true);
+        }}
+        onDragLeave={() => setDragActive(false)}
+        onDrop={handleDrop}
+        className={`relative overflow-hidden rounded-2xl border bg-[#1e2129] transition-colors ${
+          dragActive ? 'border-[#3b82f6] bg-[#3b82f6]/5' : 'border-[#2c313c]'
+        }`}
+      >
+        {/* Breadcrumb toolbar */}
+        <div className="flex items-center justify-between gap-3 border-b border-[#2c313c] px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-1.5 text-sm">
+            <button
+              type="button"
+              onClick={() => void loadDirectory('')}
+              className={`rounded-md px-2 py-0.5 font-mono text-xs transition-colors ${
+                !currentPath ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              /data
+            </button>
+            {breadcrumbs.map((part, idx) => {
+              const target = breadcrumbs.slice(0, idx + 1).join('/');
+              return (
+                <span key={target} className="inline-flex items-center gap-1.5">
+                  <ChevronRight size={14} className="text-slate-600" />
+                  <button
+                    type="button"
+                    onClick={() => void loadDirectory(target)}
+                    className={`rounded-md px-2 py-0.5 font-mono text-xs transition-colors ${
+                      idx === breadcrumbs.length - 1 ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {part}
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadDirectory(currentPath)}
+            aria-label="Refresh files"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+          </button>
+        </div>
+
+        {/* File rows */}
+        {loading && entries.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-400">Loading directory...</div>
+        ) : entries.length === 0 ? (
+          <div className="px-6 py-14 text-center text-sm text-slate-400">
+            This folder is empty. Drag and drop files here to upload.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[600px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-[#2c313c] text-[11px] uppercase tracking-wider text-slate-500">
+                  <th className="px-5 py-3 font-medium">Name</th>
+                  <th className="px-4 py-3 text-right font-medium">Size</th>
+                  <th className="px-4 py-3 font-medium">Modified</th>
+                  <th className="px-5 py-3 text-right font-medium">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.map((entry) => {
+                  const isZip = entry.extension === '.zip';
+                  return (
+                    <tr
+                      key={entry.path}
+                      className="border-b border-[#2c313c]/70 transition-colors last:border-b-0 hover:bg-[#232732]/60"
+                    >
+                      <td className="px-5 py-3">
+                        <button
+                          type="button"
+                          onClick={() => void openFile(entry)}
+                          className="flex items-center gap-3 text-left font-medium text-slate-100 hover:text-[#60a5fa]"
+                        >
+                          {entry.isDirectory ? (
+                            <Folder size={17} className="shrink-0 text-[#eab308]" />
+                          ) : isZip ? (
+                            <Archive size={17} className="shrink-0 text-[#c084fc]" />
+                          ) : EDITABLE_EXTENSIONS.has(entry.extension) ? (
+                            <FileCode2 size={17} className="shrink-0 text-[#60a5fa]" />
+                          ) : (
+                            <FileText size={17} className="shrink-0 text-slate-400" />
+                          )}
+                          <span className="truncate">{entry.name}</span>
+                        </button>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs text-slate-400 tabular-nums">
+                        {entry.isDirectory ? '—' : formatBytes(entry.size)}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-400 tabular-nums">
+                        {new Date(entry.modifiedAt).toLocaleString()}
+                      </td>
+                      <td className="px-5 py-3">
+                        <div className="flex items-center justify-end gap-1">
+                          {isZip && (
+                            <button
+                              type="button"
+                              onClick={() => void handleExtract(entry)}
+                              title="Extract archive"
+                              className="rounded-md border border-[#2c313c] bg-[#181b22] px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-[#232732]"
+                            >
+                              Extract
+                            </button>
+                          )}
+                          {!entry.isDirectory && (
+                            <a
+                              href={`/api/servers/${server.id}/files/download?path=${encodeURIComponent(entry.path)}`}
+                              title="Download file"
+                              aria-label={`Download ${entry.name}`}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+                            >
+                              <Download size={14} />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenameTarget(entry);
+                              setRenameDraft(entry.name);
+                            }}
+                            title="Rename"
+                            aria-label={`Rename ${entry.name}`}
+                            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+                          >
+                            <Pencil size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(entry)}
+                            title="Delete"
+                            aria-label={`Delete ${entry.name}`}
+                            className="rounded-lg p-1.5 text-slate-400 hover:bg-[#ef4444]/10 hover:text-[#ef4444]"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {dragActive && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#181b22]/85">
+            <div className="rounded-2xl border border-dashed border-[#3b82f6] bg-[#1e2129] px-8 py-6 text-center">
+              <Upload size={26} className="mx-auto mb-2 text-[#3b82f6]" />
+              <p className="text-sm font-medium text-white">Drop files to upload to /{currentPath || 'data'}</p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Inline File Editor Modal */}
+      {editingFile && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]">
+          <div className="animate-modal-in flex w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#2c313c] bg-[#1e2129] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#2c313c] px-5 py-4">
+              <div>
+                <h3 className="font-mono text-sm font-semibold text-white">{editingFile.name}</h3>
+                <p className="font-mono text-xs text-slate-400">/{editingFile.path}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingFile}
+                  onClick={() => void saveEditedFile()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#16a34a] disabled:opacity-50"
+                >
+                  <Save size={14} /> {savingFile ? 'Saving...' : 'Save File'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingFile(null)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+                  aria-label="Close editor"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+            <div className="p-4">
+              <CodeEditor
+                value={editingFile.content}
+                language={detectEditorLanguage(editingFile.name)}
+                minHeight="440px"
+                onChange={(next) => setEditingFile((prev) => (prev ? {...prev, content: next} : null))}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* New Folder Modal */}
+      {mkdirOpen && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/65 p-4">
+          <div className="animate-modal-in w-full max-w-sm rounded-2xl border border-[#2c313c] bg-[#1e2129] p-6 shadow-2xl">
+            <h3 className="text-base font-semibold text-white">Create Folder</h3>
+            <input
+              type="text"
+              autoFocus
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleMkdir();
+              }}
+              placeholder="plugins"
+              className="mt-4 w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3.5 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none"
+            />
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setMkdirOpen(false)}
+                className="rounded-lg border border-[#2c313c] px-4 py-2 text-xs font-medium text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleMkdir()}
+                className="rounded-lg bg-[#3b82f6] px-4 py-2 text-xs font-medium text-white hover:bg-[#2563eb]"
+              >
+                Create
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rename Modal */}
+      {renameTarget && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/65 p-4">
+          <div className="animate-modal-in w-full max-w-sm rounded-2xl border border-[#2c313c] bg-[#1e2129] p-6 shadow-2xl">
+            <h3 className="text-base font-semibold text-white">Rename Item</h3>
+            <input
+              type="text"
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleRename();
+              }}
+              className="mt-4 w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3.5 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none"
+            />
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="rounded-lg border border-[#2c313c] px-4 py-2 text-xs font-medium text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRename()}
+                className="rounded-lg bg-[#3b82f6] px-4 py-2 text-xs font-medium text-white hover:bg-[#2563eb]"
+              >
+                Save Name
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Delete ${deleteTarget?.isDirectory ? 'folder' : 'file'}?`}
+        description={
+          <span>
+            Are you sure you want to permanently delete{' '}
+            <strong className="font-mono text-white">{deleteTarget?.name}</strong>? This cannot be undone.
+          </span>
+        }
+        confirmLabel="Delete"
+        destructive
+        onConfirm={() => void handleDeleteConfirm()}
+        onCancel={() => setDeleteTarget(null)}
+      />
+    </div>
+  );
+}
