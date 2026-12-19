@@ -330,7 +330,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
                 {sftp && (
                   <span
                     className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                      sftp.demoMode
+                      sftp.demoMode || (sftp.containerRunning && !sftp.usersSynced)
                         ? 'border-[#eab308]/40 bg-[#eab308]/10 text-[#facc15]'
                         : sftp.containerRunning && sftp.usersSynced
                           ? 'border-[#22c55e]/40 bg-[#22c55e]/10 text-[#4ade80]'
@@ -342,7 +342,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
                       : sftp.containerRunning && sftp.usersSynced
                         ? 'Online'
                         : sftp.containerRunning
-                          ? 'Sync Needed'
+                          ? 'Regenerate Password'
                           : 'Container Offline'}
                   </span>
                 )}
