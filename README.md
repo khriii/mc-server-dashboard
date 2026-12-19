@@ -2,6 +2,8 @@
 
 A clean, modern Docker management panel for running multiple isolated Minecraft servers (`itzg/minecraft-server`) with real-time console logs, resource monitoring, file management, SFTP credential rotation, `server.properties` editing, and zip backups.
 
+> **Note:** The code in this repository is built with AI.
+
 ## Project Structure
 
 - `frontend/` — React + TypeScript + Vite + Tailwind CSS interface
