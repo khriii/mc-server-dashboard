@@ -43,13 +43,13 @@ A clean, modern Docker management panel for running multiple isolated Minecraft 
 Open the following TCP ports on your host firewall (`ufw` / cloud security group):
 
 - `3000` — McServerDashboard web panel (recommend placing behind HTTPS reverse proxy like Caddy/Nginx)
-- `2222` — SFTP server (`atmoz/sftp`)
+- `22` — SFTP server (`atmoz/sftp`; set `SFTP_PORT=2222` in `.env` if host OpenSSH already binds port `22`)
 - `25565–25600` (or the ports assigned to your Minecraft servers)
 
 Example with `ufw`:
 ```bash
 sudo ufw allow 3000/tcp
-sudo ufw allow 2222/tcp
+sudo ufw allow 22/tcp
 sudo ufw allow 25565:25600/tcp
 ```
 

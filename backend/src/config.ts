@@ -44,7 +44,7 @@ export const config = {
   dbPath: rawDbPath,
   backupsDir,
   sftpUsersFile: rawSftpUsersFile,
-  sftpPort: Number.parseInt(process.env.SFTP_PORT || '2222', 10) || 2222,
+  sftpPort: Number.parseInt(process.env.SFTP_PORT || '22', 10) || 22,
   sftpContainerName: process.env.SFTP_CONTAINER_NAME || 'mc-sftp',
   portRangeStart: Number.parseInt(process.env.PORT_RANGE_START || '25565', 10) || 25565,
   portRangeEnd: Number.parseInt(process.env.PORT_RANGE_END || '25600', 10) || 25600,

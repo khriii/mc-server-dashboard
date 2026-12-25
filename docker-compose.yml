@@ -40,7 +40,7 @@ services:
     cap_add:
       - SYS_ADMIN
     ports:
-      - "${SFTP_PORT:-2222}:22"
+      - "${SFTP_PORT:-22}:22"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -56,7 +56,23 @@ services:
           done < /etc/sftp/mounts.conf
         fi
         EOF
-        chmod +x /etc/sftp.d/bind-servers.sh
+        cat <<'EOF' > /etc/sftp.d/sync-passwords.sh
+        #!/bin/sh
+        if [ -f /etc/sftp/users.conf ]; then
+          while IFS=: read -r user pass rest; do
+            case "$$user" in ''|'#'*|*[!a-zA-Z0-9_-]*) continue ;; esac
+            pass="$$(printf '%s' "$$pass" | tr -d '\r')"
+            [ -z "$$pass" ] && continue
+            if id "$$user" >/dev/null 2>&1; then
+              printf '%s:%s\n' "$$user" "$$pass" | chpasswd || true
+              if [ -d "/home/$$user" ]; then
+                chown root:root "/home/$$user" && chmod 755 "/home/$$user" || true
+              fi
+            fi
+          done < /etc/sftp/users.conf
+        fi
+        EOF
+        chmod +x /etc/sftp.d/bind-servers.sh /etc/sftp.d/sync-passwords.sh
         exec /entrypoint
     volumes:
       - sftp_config:/etc/sftp:ro

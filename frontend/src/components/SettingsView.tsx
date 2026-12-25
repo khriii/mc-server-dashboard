@@ -199,7 +199,7 @@ export function SettingsView({currentUser, host}: SettingsViewProps) {
                 value: host ? `${host.cpuCoresTotal} threads` : '—',
               },
               {label: 'Public Host', value: host?.publicHost || '—'},
-              {label: 'SFTP Port', value: String(host?.sftpPort ?? 2222)},
+              {label: 'SFTP Port', value: String(host?.sftpPort ?? 22)},
               {label: 'Port Range', value: `${host?.portRangeStart ?? 25565} – ${host?.portRangeEnd ?? 25600}`},
               {label: 'Data Directory', value: host?.dataDir || '—'},
             ].map((row) => (
