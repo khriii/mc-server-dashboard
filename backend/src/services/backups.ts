@@ -121,7 +121,7 @@ export async function restoreServerBackup(
     }
 
     clearDirectoryContents(server.dataDir);
-    extractZipSafely(fullPath, server.dataDir);
+    await extractZipSafely(fullPath, server.dataDir);
     await runtime.ensureServerFiles(server);
 
     if (wasRunning) {

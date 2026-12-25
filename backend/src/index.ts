@@ -210,6 +210,20 @@ export async function startServer(): Promise<void> {
     })
   );
 
+  app.use('/api', (err: Error & {status?: number; code?: string}, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = typeof err.status === 'number' && err.status >= 400 && err.status < 600
+      ? err.status
+      : err.code === 'LIMIT_FILE_SIZE'
+        ? 413
+        : err.code?.startsWith('LIMIT_')
+          ? 400
+          : 500;
+    const message = err.code === 'LIMIT_FILE_SIZE'
+      ? 'File exceeds maximum allowed upload size'
+      : err.message || 'Internal server error';
+    res.status(status).json({error: message});
+  });
+
   // Serve frontend: Vite middleware in dev, compiled dist/public in production
   if (!config.isProduction) {
     const {createServer: createViteServer} = await import('vite');

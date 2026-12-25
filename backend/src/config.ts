@@ -52,6 +52,6 @@ export const config = {
   dockerSocket: process.env.DOCKER_SOCKET || '/var/run/docker.sock',
   dockerNetwork: process.env.DOCKER_NETWORK || 'mcnet',
   cookieName: 'mcsm_session',
-  maxUploadBytes: 512 * 1024 * 1024, // 512 MB for modpacks & uploads
+  maxUploadBytes: 2 * 1024 * 1024 * 1024, // 2 GB for modpacks & uploads
   panelLabel: 'mcserverdashboard',
 } as const;

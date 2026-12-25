@@ -366,19 +366,19 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- MODPACK IMPORT ---- */
-  router.post('/servers/import-modpack', requireAdmin, upload.single('file'), (req, res) => {
+  router.post('/servers/import-modpack', requireAdmin, upload.single('file'), async (req, res) => {
     if (!req.file) {
       res.status(400).json({error: 'Please upload a .zip modpack archive'});
       return;
     }
     const ext = path.extname(req.file.originalname).toLowerCase();
     if (ext !== '.zip') {
-      fs.unlink(req.file.path, () => {});
+      await fs.promises.unlink(req.file.path).catch(() => {});
       res.status(400).json({error: 'Only .zip modpack server packs are supported'});
       return;
     }
     try {
-      const meta = inspectModpackZip(req.file.path);
+      const meta = await inspectModpackZip(req.file.path);
       const token = crypto.randomUUID();
       modpackStaging.set(token, {
         filepath: req.file.path,
@@ -392,7 +392,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
         ...meta,
       });
     } catch (err) {
-      fs.unlink(req.file.path, () => {});
+      await fs.promises.unlink(req.file.path).catch(() => {});
       res.status(400).json({error: `Could not read modpack archive: ${(err as Error).message}`});
     }
   });
@@ -434,7 +434,10 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
 
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({error: 'Invalid server configuration. Ensure name, resources, and EULA acceptance are provided.'});
+      const detail = parsed.error.issues
+        .map((issue) => `${issue.path.join('.') || 'field'}: ${issue.message}`)
+        .join('; ');
+      res.status(400).json({error: `Invalid server configuration (${detail})`});
       return;
     }
 
@@ -480,17 +483,20 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     let modpackName: string | null = null;
     if (parsed.data.importToken) {
       const staged = modpackStaging.get(parsed.data.importToken);
-      if (staged && fs.existsSync(staged.filepath)) {
-        try {
-          extractZipSafely(staged.filepath, dataDir);
-          modpackName = staged.name || staged.originalName;
-        } catch (err) {
-          res.status(400).json({error: `Failed to extract modpack: ${(err as Error).message}`});
-          return;
-        } finally {
-          fs.unlink(staged.filepath, () => {});
-          modpackStaging.delete(parsed.data.importToken);
-        }
+      if (!staged || !fs.existsSync(staged.filepath)) {
+        modpackStaging.delete(parsed.data.importToken);
+        res.status(400).json({error: 'Modpack upload expired or was not found. Please upload the .zip again.'});
+        return;
+      }
+      try {
+        await extractZipSafely(staged.filepath, dataDir, {stripSingleTopFolder: true});
+        modpackName = staged.name || staged.originalName;
+      } catch (err) {
+        res.status(400).json({error: `Failed to extract modpack: ${(err as Error).message}`});
+        return;
+      } finally {
+        await fs.promises.unlink(staged.filepath).catch(() => {});
+        modpackStaging.delete(parsed.data.importToken);
       }
     }
 
@@ -898,27 +904,59 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       .join('/');
   }
 
-  router.post('/servers/:id/files/upload', upload.array('files', 200), (req, res) => {
+  async function moveUploadedFile(src: string, dest: string): Promise<void> {
+    try {
+      await fs.promises.rename(src, dest);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EXDEV') {
+        await fs.promises.copyFile(src, dest);
+        await fs.promises.unlink(src).catch(() => {});
+        return;
+      }
+      throw err;
+    }
+  }
+
+  router.post('/servers/:id/files/upload', upload.array('files', 200), async (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
-    const cleanupUploaded = () => {
-      for (const file of files) fs.unlink(file.path, () => {});
+    const cleanupUploaded = async () => {
+      await Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => {})));
     };
     const server = requireServer(req, res);
     if (!server) {
-      cleanupUploaded();
+      await cleanupUploaded();
       return;
     }
     try {
       const targetRel = typeof req.body?.path === 'string' ? req.body.path : '';
       const targetDir = resolveSafePath(server.dataDir, targetRel);
-      fs.mkdirSync(targetDir, {recursive: true});
+      await fs.promises.mkdir(targetDir, {recursive: true});
 
-      const rawRelPaths = req.body?.relativePaths;
-      const relPaths: string[] = Array.isArray(rawRelPaths)
-        ? rawRelPaths.filter((v): v is string => typeof v === 'string')
-        : typeof rawRelPaths === 'string'
-          ? [rawRelPaths]
-          : [];
+      let relPaths: string[] | null = null;
+      const rawManifest = req.body?.relativePathsManifest;
+      if (typeof rawManifest === 'string' && rawManifest.trim().length > 0) {
+        const parsed = JSON.parse(rawManifest) as unknown;
+        if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === 'string')) {
+          throw new Error('Invalid upload manifest');
+        }
+        if (parsed.length !== files.length) {
+          throw new Error('Upload manifest length does not match uploaded files');
+        }
+        relPaths = parsed;
+      } else {
+        const rawRelPaths = req.body?.relativePaths;
+        if (Array.isArray(rawRelPaths)) {
+          relPaths = rawRelPaths.filter((v): v is string => typeof v === 'string');
+          if (relPaths.length !== files.length) {
+            throw new Error('Uploaded relative paths do not match uploaded files');
+          }
+        } else if (typeof rawRelPaths === 'string') {
+          if (files.length !== 1) {
+            throw new Error('Uploaded relative paths do not match uploaded files');
+          }
+          relPaths = [rawRelPaths];
+        }
+      }
 
       const rawEmptyDirs = req.body?.emptyDirs;
       let emptyDirs: string[] = [];
@@ -935,24 +973,23 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       for (const rawDir of emptyDirs) {
         const safeRelDir = sanitizeRelativeUploadPath(rawDir);
         const destDir = resolveSafePath(targetDir, safeRelDir);
-        fs.mkdirSync(destDir, {recursive: true});
+        await fs.promises.mkdir(destDir, {recursive: true});
         createdDirs.push(safeRelDir);
       }
 
       const saved: string[] = [];
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        const rawRel = relPaths[i];
+        const rawRel = relPaths ? relPaths[i] : undefined;
         const safeRel = rawRel ? sanitizeRelativeUploadPath(rawRel) : sanitizeFilename(file.originalname);
         const dest = resolveSafePath(targetDir, safeRel);
-        fs.mkdirSync(path.dirname(dest), {recursive: true});
-        fs.copyFileSync(file.path, dest);
-        fs.unlink(file.path, () => {});
+        await fs.promises.mkdir(path.dirname(dest), {recursive: true});
+        await moveUploadedFile(file.path, dest);
         saved.push(safeRel);
       }
       res.json({ok: true, files: saved, directories: createdDirs});
     } catch (err) {
-      cleanupUploaded();
+      await cleanupUploaded();
       res.status(400).json({error: (err as Error).message});
     }
   });
@@ -991,7 +1028,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.post('/servers/:id/files/extract', (req, res) => {
+  router.post('/servers/:id/files/extract', async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1002,7 +1039,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
         return;
       }
       const destDir = path.dirname(zipPath);
-      const count = extractZipSafely(zipPath, destDir);
+      const count = await extractZipSafely(zipPath, destDir);
       res.json({ok: true, extractedFiles: count});
     } catch (err) {
       res.status(400).json({error: (err as Error).message});

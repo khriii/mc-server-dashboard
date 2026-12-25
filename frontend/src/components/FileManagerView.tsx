@@ -62,7 +62,32 @@ interface UploadItem {
   relativePath: string;
 }
 
-const UPLOAD_BATCH_SIZE = 50;
+const UPLOAD_BATCH_MAX_FILES = 10;
+const UPLOAD_BATCH_MAX_BYTES = 25 * 1024 * 1024; // 25 MB per batch
+
+function createUploadBatches(items: UploadItem[]): UploadItem[][] {
+  const batches: UploadItem[][] = [];
+  let current: UploadItem[] = [];
+  let currentBytes = 0;
+
+  for (const item of items) {
+    const size = item.file.size || 0;
+    if (
+      current.length > 0 &&
+      (current.length >= UPLOAD_BATCH_MAX_FILES || currentBytes + size > UPLOAD_BATCH_MAX_BYTES)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += size;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
 
 function readAllDirectoryEntries(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
   return new Promise((resolve, reject) => {
@@ -182,6 +207,21 @@ export function FileManagerView({server}: FileManagerViewProps) {
       .catch(() => setSftp(null));
   }, [serverId, loadDirectory]);
 
+  // Prevent browser from navigating away if user drops a file/folder slightly outside the drop zone
+  useEffect(() => {
+    const prevent = (e: globalThis.DragEvent) => {
+      if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
+
   if (!server) {
     return (
       <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-12 text-center text-sm text-slate-400">
@@ -207,20 +247,21 @@ export function FileManagerView({server}: FileManagerViewProps) {
           body: form,
         });
       } else {
+        const batches = createUploadBatches(items);
         let sent = 0;
-        for (let i = 0; i < items.length; i += UPLOAD_BATCH_SIZE) {
-          const batch = items.slice(i, i + UPLOAD_BATCH_SIZE);
-          if (total > UPLOAD_BATCH_SIZE) {
+        for (let i = 0; i < batches.length; i++) {
+          const batch = batches[i];
+          if (batches.length > 1) {
             setUploadProgress(`Uploading ${sent}/${total}...`);
           }
           const form = new FormData();
           form.append('path', currentPath);
+          form.append('relativePathsManifest', JSON.stringify(batch.map((item) => item.relativePath)));
           if (i === 0 && emptyDirs.length > 0) {
             form.append('emptyDirs', JSON.stringify(emptyDirs));
           }
           for (const item of batch) {
             form.append('files', item.file);
-            form.append('relativePaths', item.relativePath);
           }
           await apiRequest(`/api/servers/${server.id}/files/upload`, {
             method: 'POST',
@@ -278,6 +319,10 @@ export function FileManagerView({server}: FileManagerViewProps) {
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
+    if (uploading) {
+      notify('An upload is already in progress', 'info');
+      return;
+    }
 
     // Capture FileSystemEntry handles synchronously before DataTransfer clears on await
     const droppedEntries: FileSystemEntry[] = [];
@@ -292,14 +337,19 @@ export function FileManagerView({server}: FileManagerViewProps) {
     if (droppedEntries.length > 0) {
       const files: UploadItem[] = [];
       const emptyDirs: string[] = [];
+      setUploading(true);
+      setUploadProgress('Scanning folders...');
       try {
         for (const entry of droppedEntries) {
           await collectDroppedEntry(entry, '', files, emptyDirs);
         }
-        await uploadItems(files, emptyDirs);
       } catch {
+        setUploading(false);
+        setUploadProgress(null);
         notify('Could not read one or more dropped folders', 'error');
+        return;
       }
+      await uploadItems(files, emptyDirs);
       return;
     }
 

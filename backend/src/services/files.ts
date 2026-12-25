@@ -1,14 +1,152 @@
 import fs from 'fs';
 import path from 'path';
-import AdmZip from 'adm-zip';
 import {ZipArchive} from 'archiver';
+import yauzl, {type Entry, type ZipFile} from 'yauzl';
 import {config} from '../config.js';
 import type {FileEntry, ServerType} from '../types.js';
 import {detectJavaRuntime, resolveSafePath} from '../utils/security.js';
 
 const MAX_ZIP_ENTRIES = 50_000;
-const MAX_ZIP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+const MAX_ZIP_TOTAL_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB
 const MAX_MANIFEST_BYTES = 1024 * 1024; // 1 MB
+
+const STANDARD_MC_DIRS = new Set([
+  'mods',
+  'config',
+  'defaultconfigs',
+  'world',
+  'world_nether',
+  'world_the_end',
+  'libraries',
+  'kubejs',
+  'scripts',
+  'resourcepacks',
+  'shaderpacks',
+  'datapacks',
+  'plugins',
+  'logs',
+  'cache',
+  'versions',
+  'overrides',
+]);
+
+function openZipFile(zipPath: string): Promise<ZipFile> {
+  return new Promise((resolve, reject) => {
+    yauzl.open(zipPath, {lazyEntries: true, decodeStrings: true, validateEntrySizes: false}, (err, zipfile) => {
+      if (err || !zipfile) {
+        reject(err || new Error('Failed to open zip archive'));
+        return;
+      }
+      resolve(zipfile);
+    });
+  });
+}
+
+function openEntryStream(zipfile: ZipFile, entry: Entry): Promise<NodeJS.ReadableStream> {
+  return new Promise((resolve, reject) => {
+    zipfile.openReadStream(entry, (err, stream) => {
+      if (err || !stream) {
+        reject(err || new Error(`Failed to read archive entry: ${entry.fileName}`));
+        return;
+      }
+      resolve(stream);
+    });
+  });
+}
+
+function isIgnoredArchiveEntry(normalizedName: string): boolean {
+  if (!normalizedName || normalizedName === '.' || normalizedName === './') return true;
+  if (normalizedName.startsWith('__MACOSX/') || normalizedName === '__MACOSX') return true;
+  if (normalizedName.endsWith('/.DS_Store') || normalizedName === '.DS_Store') return true;
+  return false;
+}
+
+function assertNotSymlink(entry: Entry, entryName: string): void {
+  const externalAttr = (entry.externalFileAttributes || 0) >>> 0;
+  const unixMode = (externalAttr >>> 16) & 0o170000;
+  if (unixMode === 0o120000) {
+    throw new Error(`Blocked unsafe symlink archive entry: ${entryName}`);
+  }
+}
+
+function readStreamLimited(stream: NodeJS.ReadableStream, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    stream.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        (stream as fs.ReadStream).destroy?.();
+        reject(new Error('Manifest exceeds maximum allowed size'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+async function detectSingleWrapperPrefix(zipPath: string): Promise<string | null> {
+  const zipfile = await openZipFile(zipPath);
+  let commonRoot: string | null = null;
+  let hasRootFile = false;
+  let count = 0;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      zipfile.close();
+      resolve(val);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      zipfile.close();
+      reject(err);
+    };
+
+    zipfile.on('error', fail);
+    zipfile.on('entry', (entry: Entry) => {
+      count++;
+      if (count > MAX_ZIP_ENTRIES) {
+        fail(new Error(`Archive contains too many entries (max ${MAX_ZIP_ENTRIES})`));
+        return;
+      }
+      const normalized = entry.fileName.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+      if (normalized.includes('\0') || isIgnoredArchiveEntry(normalized)) {
+        zipfile.readEntry();
+        return;
+      }
+      const parts = normalized.split('/').filter(Boolean);
+      if (parts.length === 0) {
+        zipfile.readEntry();
+        return;
+      }
+      if (parts.length === 1 && !normalized.endsWith('/')) {
+        hasRootFile = true;
+        done(null);
+        return;
+      }
+      const top = parts[0];
+      if (STANDARD_MC_DIRS.has(top.toLowerCase())) {
+        done(null);
+        return;
+      }
+      if (commonRoot === null) {
+        commonRoot = top;
+      } else if (commonRoot !== top) {
+        done(null);
+        return;
+      }
+      zipfile.readEntry();
+    });
+    zipfile.on('end', () => done(hasRootFile ? null : commonRoot));
+    zipfile.readEntry();
+  });
+}
 
 export async function calculateDirectorySizeBytes(dirPath: string): Promise<number> {
   let total = 0;
@@ -91,53 +229,120 @@ export function listDirectory(baseDir: string, relativePath = ''): FileEntry[] {
   return results;
 }
 
-/**
- * Safe zip extraction preventing zip-slip path traversal, symlink entries,
- * and oversized decompression (zip-bomb protection).
- */
-export function extractZipSafely(zipPath: string, destinationDir: string): number {
-  const resolvedDest = path.resolve(destinationDir);
-  fs.mkdirSync(resolvedDest, {recursive: true});
-  const zip = new AdmZip(zipPath);
-  const entries = zip.getEntries();
-  if (entries.length > MAX_ZIP_ENTRIES) {
-    throw new Error(`Archive contains too many entries (max ${MAX_ZIP_ENTRIES})`);
-  }
+export interface ExtractZipOptions {
+  stripSingleTopFolder?: boolean;
+}
 
+/**
+ * Streaming safe zip extraction (supports ZIP64 & large modpacks) preventing
+ * zip-slip path traversal, symlink entries, and oversized decompression.
+ */
+export async function extractZipSafely(
+  zipPath: string,
+  destinationDir: string,
+  options: ExtractZipOptions = {}
+): Promise<number> {
+  const resolvedDest = path.resolve(destinationDir);
+  await fs.promises.mkdir(resolvedDest, {recursive: true});
+
+  const wrapperPrefix = options.stripSingleTopFolder
+    ? await detectSingleWrapperPrefix(zipPath)
+    : null;
+  const zipfile = await openZipFile(zipPath);
+
+  let entryCount = 0;
   let extracted = 0;
   let totalBytes = 0;
 
-  for (const entry of entries) {
-    const entryName = entry.entryName.replace(/\\/g, '/');
-    if (entryName.includes('\0')) continue;
-    // Block POSIX symlink archive entries (check both header.attr and attr)
-    const externalAttr = (entry.header?.attr || entry.attr || 0) >>> 0;
-    const unixMode = (externalAttr >>> 16) & 0o170000;
-    if (unixMode === 0o120000) {
-      throw new Error(`Blocked unsafe symlink archive entry: ${entryName}`);
-    }
-    const targetPath = resolveSafePath(resolvedDest, entryName);
-    if (entry.isDirectory) {
-      fs.mkdirSync(targetPath, {recursive: true});
-    } else {
-      const declaredSize = entry.header?.size || 0;
-      if (totalBytes + declaredSize > MAX_ZIP_TOTAL_BYTES) {
-        throw new Error('Archive exceeds maximum allowed extracted size (2 GB)');
-      }
-      const data = entry.getData();
-      totalBytes += data.length;
-      if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
-        throw new Error('Archive exceeds maximum allowed extracted size (2 GB)');
-      }
-      fs.mkdirSync(path.dirname(targetPath), {recursive: true});
-      // Re-verify after ensuring parent dirs exist
-      const safeTarget = resolveSafePath(resolvedDest, entryName);
-      fs.writeFileSync(safeTarget, data);
-      extracted++;
-    }
-  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (count: number) => {
+      if (settled) return;
+      settled = true;
+      zipfile.close();
+      resolve(count);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      zipfile.close();
+      reject(err);
+    };
 
-  return extracted;
+    zipfile.on('error', fail);
+    zipfile.on('end', () => finish(extracted));
+    zipfile.on('entry', (entry: Entry) => {
+      void (async () => {
+        try {
+          entryCount++;
+          if (entryCount > MAX_ZIP_ENTRIES) {
+            throw new Error(`Archive contains too many entries (max ${MAX_ZIP_ENTRIES})`);
+          }
+
+          let entryName = entry.fileName.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+          if (entryName.includes('\0') || isIgnoredArchiveEntry(entryName)) {
+            zipfile.readEntry();
+            return;
+          }
+
+          assertNotSymlink(entry, entryName);
+
+          if (wrapperPrefix && entryName.startsWith(`${wrapperPrefix}/`)) {
+            entryName = entryName.slice(wrapperPrefix.length + 1);
+            if (!entryName) {
+              zipfile.readEntry();
+              return;
+            }
+          }
+
+          const isDir = entryName.endsWith('/');
+          const targetPath = resolveSafePath(resolvedDest, entryName);
+          if (isDir) {
+            await fs.promises.mkdir(targetPath, {recursive: true});
+            zipfile.readEntry();
+            return;
+          }
+
+          await fs.promises.mkdir(path.dirname(targetPath), {recursive: true});
+          // Re-verify after ensuring parent dirs exist
+          const safeTarget = resolveSafePath(resolvedDest, entryName);
+          const readStream = await openEntryStream(zipfile, entry);
+          const writeStream = fs.createWriteStream(safeTarget);
+
+          await new Promise<void>((resWrite, rejWrite) => {
+            let aborted = false;
+            const onAbort = (err: Error) => {
+              if (aborted) return;
+              aborted = true;
+              (readStream as fs.ReadStream).destroy?.();
+              writeStream.destroy();
+              fs.promises.unlink(safeTarget).catch(() => {});
+              rejWrite(err);
+            };
+            readStream.on('data', (chunk: Buffer) => {
+              totalBytes += chunk.length;
+              if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+                onAbort(new Error('Archive exceeds maximum allowed extracted size (4 GB)'));
+              }
+            });
+            readStream.on('error', onAbort);
+            writeStream.on('error', onAbort);
+            writeStream.on('finish', () => {
+              if (!aborted) resWrite();
+            });
+            readStream.pipe(writeStream);
+          });
+
+          extracted++;
+          zipfile.readEntry();
+        } catch (err) {
+          fail(err as Error);
+        }
+      })();
+    });
+
+    zipfile.readEntry();
+  });
 }
 
 export interface ModpackMetadata {
@@ -152,25 +357,89 @@ export interface ModpackMetadata {
 }
 
 /**
- * Inspects a CurseForge / server pack zip manifest.json if present.
+ * Streaming inspection of a CurseForge / server pack zip archive.
+ * Reads only manifest.json (no full-archive buffering into RAM) and checks
+ * whether server mod JARs are actually bundled inside the archive.
  */
-export function inspectModpackZip(zipPath: string): Omit<ModpackMetadata, 'extractedFiles'> {
+export async function inspectModpackZip(zipPath: string): Promise<Omit<ModpackMetadata, 'extractedFiles'>> {
+  const empty: Omit<ModpackMetadata, 'extractedFiles'> = {
+    detected: false,
+    name: null,
+    type: null,
+    version: null,
+    javaTag: null,
+    javaLabel: null,
+    warning: null,
+  };
+
+  let zipfile: ZipFile;
   try {
-    const zip = new AdmZip(zipPath);
-    const manifestEntry = zip.getEntries().find((e) => {
-      const n = e.entryName.replace(/\\/g, '/').toLowerCase();
-      return n === 'manifest.json' || n.endsWith('/manifest.json');
+    zipfile = await openZipFile(zipPath);
+  } catch (err) {
+    throw new Error(`Invalid or corrupted .zip archive: ${(err as Error).message}`);
+  }
+
+  let hasModJars = false;
+  let manifestData: Buffer | null = null;
+  let entryCount = 0;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      zipfile.on('error', fail);
+      zipfile.on('end', done);
+      zipfile.on('entry', (entry: Entry) => {
+        void (async () => {
+          try {
+            entryCount++;
+            if (entryCount > MAX_ZIP_ENTRIES) {
+              throw new Error(`Archive contains too many entries (max ${MAX_ZIP_ENTRIES})`);
+            }
+            const normalized = entry.fileName.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+            if (normalized.includes('\0') || isIgnoredArchiveEntry(normalized)) {
+              zipfile.readEntry();
+              return;
+            }
+            const lower = normalized.toLowerCase();
+            if (lower.endsWith('.jar') && (lower.startsWith('mods/') || lower.includes('/mods/'))) {
+              hasModJars = true;
+            }
+            if (!manifestData && (lower === 'manifest.json' || lower.endsWith('/manifest.json')) && !lower.includes('/overrides/')) {
+              if (entry.uncompressedSize <= MAX_MANIFEST_BYTES) {
+                const stream = await openEntryStream(zipfile, entry);
+                manifestData = await readStreamLimited(stream, MAX_MANIFEST_BYTES);
+              }
+            }
+            zipfile.readEntry();
+          } catch (err) {
+            fail(err as Error);
+          }
+        })();
+      });
+      zipfile.readEntry();
     });
-    if (!manifestEntry) {
-      return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null, warning: null};
-    }
+  } finally {
+    zipfile.close();
+  }
 
-    const rawManifest = manifestEntry.getData();
-    if (rawManifest.length > MAX_MANIFEST_BYTES) {
-      return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null, warning: null};
-    }
+  if (!manifestData) {
+    return empty;
+  }
 
-    const parsed = JSON.parse(rawManifest.toString('utf8')) as {
+  try {
+    const text = (manifestData as Buffer).toString('utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(text) as {
       name?: string;
       minecraft?: {
         version?: string;
@@ -178,8 +447,11 @@ export function inspectModpackZip(zipPath: string): Omit<ModpackMetadata, 'extra
       };
     };
 
-    const mcVersion = parsed.minecraft?.version || null;
-    const loaderList = parsed.minecraft?.modLoaders || [];
+    const mcVersion = typeof parsed.minecraft?.version === 'string' ? parsed.minecraft.version.trim() : null;
+    const rawName = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+    const safeName = rawName ? rawName.slice(0, 48) : null;
+
+    const loaderList = Array.isArray(parsed.minecraft?.modLoaders) ? parsed.minecraft.modLoaders : [];
     const primaryLoader = loaderList.find((l) => l.primary) || loaderList[0];
     let detectedType: ServerType | null = null;
     let warning: string | null = null;
@@ -191,21 +463,27 @@ export function inspectModpackZip(zipPath: string): Omit<ModpackMetadata, 'extra
         detectedType = 'NEOFORGE';
       } else if (lower.includes('forge')) {
         detectedType = 'FORGE';
+      } else if (lower.includes('paper')) {
+        detectedType = 'PAPER';
       }
+    }
+
+    if (!hasModJars && detectedType && detectedType !== 'PAPER') {
+      warning = 'This looks like a client manifest.json pack (no mods/*.jar found). Upload the server pack .zip so mods are included.';
     }
 
     const java = mcVersion ? detectJavaRuntime(mcVersion) : null;
     return {
       detected: Boolean(mcVersion || detectedType || warning),
-      name: parsed.name || null,
+      name: safeName,
       type: detectedType,
-      version: mcVersion,
+      version: mcVersion || null,
       javaTag: java?.javaTag || null,
       javaLabel: java?.javaLabel || null,
       warning,
     };
   } catch {
-    return {detected: false, name: null, type: null, version: null, javaTag: null, javaLabel: null, warning: null};
+    return empty;
   }
 }
 

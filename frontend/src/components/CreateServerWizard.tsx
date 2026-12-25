@@ -160,7 +160,10 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
       if (data.detected) {
         if (data.type) setType(data.type);
         if (data.version) setVersion(data.version);
-        if (data.name) setName(data.name);
+        if (data.name) {
+          const safeName = data.name.trim().slice(0, 48);
+          if (safeName.length >= 2) setName(safeName);
+        }
         if (data.warning) {
           notify(data.warning, 'warning');
         } else {
