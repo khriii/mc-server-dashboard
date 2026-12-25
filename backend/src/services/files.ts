@@ -350,6 +350,7 @@ export interface ModpackMetadata {
   name: string | null;
   type: ServerType | null;
   version: string | null;
+  loaderVersion: string | null;
   javaTag: string | null;
   javaLabel: string | null;
   warning?: string | null;
@@ -367,6 +368,7 @@ export async function inspectModpackZip(zipPath: string): Promise<Omit<ModpackMe
     name: null,
     type: null,
     version: null,
+    loaderVersion: null,
     javaTag: null,
     javaLabel: null,
     warning: null,
@@ -454,15 +456,21 @@ export async function inspectModpackZip(zipPath: string): Promise<Omit<ModpackMe
     const loaderList = Array.isArray(parsed.minecraft?.modLoaders) ? parsed.minecraft.modLoaders : [];
     const primaryLoader = loaderList.find((l) => l.primary) || loaderList[0];
     let detectedType: ServerType | null = null;
+    let loaderVersion: string | null = null;
     let warning: string | null = null;
     if (primaryLoader?.id) {
-      const lower = primaryLoader.id.toLowerCase();
+      const trimmedId = primaryLoader.id.trim();
+      const lower = trimmedId.toLowerCase();
       if (lower.includes('fabric')) {
         detectedType = 'FABRIC';
       } else if (lower.includes('neoforge')) {
         detectedType = 'NEOFORGE';
+        const match = trimmedId.match(/^neoforge-(.+)$/i);
+        if (match && /^[a-zA-Z0-9._-]+$/.test(match[1])) loaderVersion = match[1];
       } else if (lower.includes('forge')) {
         detectedType = 'FORGE';
+        const match = trimmedId.match(/^forge-(.+)$/i);
+        if (match && /^[a-zA-Z0-9._-]+$/.test(match[1])) loaderVersion = match[1];
       } else if (lower.includes('paper')) {
         detectedType = 'PAPER';
       }
@@ -478,6 +486,7 @@ export async function inspectModpackZip(zipPath: string): Promise<Omit<ModpackMe
       name: safeName,
       type: detectedType,
       version: mcVersion || null,
+      loaderVersion,
       javaTag: java?.javaTag || null,
       javaLabel: java?.javaLabel || null,
       warning,

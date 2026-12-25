@@ -33,6 +33,7 @@ export interface ServerSummary {
   name: string;
   type: ServerType;
   version: string;
+  loaderVersion: string | null;
   javaTag: string;
   javaLabel: string;
   motd: string;
@@ -80,6 +81,14 @@ export interface VersionOption {
   recommended?: boolean;
   javaTag: string;
   javaLabel: string;
+}
+
+export interface LoaderVersionOption {
+  id: string;
+  label: string;
+  latest?: boolean;
+  recommended?: boolean;
+  beta?: boolean;
 }
 
 export interface PortCheckResult {

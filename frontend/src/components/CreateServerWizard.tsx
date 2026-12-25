@@ -17,7 +17,14 @@ import {
 import {useEffect, useRef, useState, type ChangeEvent} from 'react';
 import {formatMb} from '../i18n';
 import {apiRequest, ApiError} from '../lib/api';
-import type {HostResources, PortCheckResult, ServerSummary, ServerType, VersionOption} from '../types';
+import type {
+  HostResources,
+  LoaderVersionOption,
+  PortCheckResult,
+  ServerSummary,
+  ServerType,
+  VersionOption,
+} from '../types';
 import {formatServerTypeLabel} from './ServerTypeIcon';
 import {useToast} from './ToastProvider';
 
@@ -43,6 +50,7 @@ interface ModpackState {
   name: string | null;
   type: ServerType | null;
   version: string | null;
+  loaderVersion?: string | null;
   javaLabel: string | null;
   warning?: string | null;
 }
@@ -58,6 +66,10 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
   const [versionsSource, setVersionsSource] = useState<'live' | 'fallback'>('live');
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [version, setVersion] = useState('1.21.4');
+  const [loaderVersions, setLoaderVersions] = useState<LoaderVersionOption[]>([]);
+  const [loaderVersionsSource, setLoaderVersionsSource] = useState<'live' | 'fallback'>('live');
+  const [loadingLoaderVersions, setLoadingLoaderVersions] = useState(false);
+  const [loaderVersion, setLoaderVersion] = useState('');
   const [motd, setMotd] = useState('Welcome to our Minecraft server!');
 
   const [modpack, setModpack] = useState<ModpackState | null>(null);
@@ -86,6 +98,8 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
     setStep(1);
     setAcceptEula(false);
     setModpack(null);
+    setLoaderVersion('');
+    setLoaderVersions([]);
     setPortCheck(null);
     setLiveHost(host);
     setMemoryMb(Math.min(2048, host?.memoryTotalMb ?? 2048));
@@ -134,6 +148,47 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
     };
   }, [open, type, modpack?.detected]);
 
+  // Fetch specific Forge/NeoForge build versions when MC version changes
+  useEffect(() => {
+    if (!open || (type !== 'FORGE' && type !== 'NEOFORGE') || !version) {
+      setLoaderVersions([]);
+      setLoaderVersion('');
+      return;
+    }
+    let cancelled = false;
+    setLoadingLoaderVersions(true);
+    apiRequest<{
+      versions: LoaderVersionOption[];
+      defaultVersion: string | null;
+      source: 'live' | 'fallback';
+    }>(`/api/versions/${type}/${encodeURIComponent(version)}/loaders`)
+      .then((res) => {
+        if (cancelled) return;
+        setLoaderVersions(res.versions);
+        setLoaderVersionsSource(res.source);
+        if (modpack?.detected && modpack.type === type && modpack.version === version && modpack.loaderVersion) {
+          setLoaderVersion(modpack.loaderVersion);
+        } else {
+          setLoaderVersion(res.defaultVersion || res.versions[0]?.id || '');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLoaderVersions([]);
+          setLoaderVersionsSource('fallback');
+          if (!(modpack?.detected && modpack.loaderVersion)) {
+            setLoaderVersion('');
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingLoaderVersions(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, type, version, modpack?.detected, modpack?.type, modpack?.version, modpack?.loaderVersion]);
+
   if (!open) return null;
 
   const selectedVersionObj = versions.find((v) => v.id === version);
@@ -160,6 +215,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
       if (data.detected) {
         if (data.type) setType(data.type);
         if (data.version) setVersion(data.version);
+        if (data.loaderVersion) setLoaderVersion(data.loaderVersion);
         if (data.name) {
           const safeName = data.name.trim().slice(0, 48);
           if (safeName.length >= 2) setName(safeName);
@@ -167,7 +223,8 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
         if (data.warning) {
           notify(data.warning, 'warning');
         } else {
-          notify(`Modpack detected: ${data.type || type} ${data.version || version}`, 'success');
+          const buildInfo = data.loaderVersion ? ` (${data.loaderVersion})` : '';
+          notify(`Modpack detected: ${data.type || type} ${data.version || version}${buildInfo}`, 'success');
         }
       } else {
         notify('Modpack uploaded. No manifest.json found — select software and version manually.', 'info');
@@ -248,6 +305,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
           name: name.trim(),
           type,
           version,
+          loaderVersion: (type === 'FORGE' || type === 'NEOFORGE') && loaderVersion ? loaderVersion : null,
           motd: motd.trim() || 'A Minecraft Server',
           memoryMb,
           cpuCores,
@@ -424,6 +482,42 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
                   </div>
                 </div>
               </div>
+
+              {(type === 'FORGE' || type === 'NEOFORGE') && (
+                <div>
+                  <label htmlFor="srv-loader-version" className="mb-1.5 flex items-center justify-between text-xs font-medium text-slate-300">
+                    <span>{type === 'FORGE' ? 'Forge Version' : 'NeoForge Version'}</span>
+                    <span className="text-[11px] text-slate-500">
+                      {loadingLoaderVersions
+                        ? 'Loading builds...'
+                        : loaderVersions.length > 0
+                          ? `${loaderVersions.length} builds · ${loaderVersionsSource === 'live' ? 'Maven API' : 'Fallback'}`
+                          : 'Auto-resolve'}
+                    </span>
+                  </label>
+                  <select
+                    id="srv-loader-version"
+                    value={loaderVersion}
+                    disabled={loadingLoaderVersions || Boolean(modpack?.detected && modpack.loaderVersion)}
+                    onChange={(e) => setLoaderVersion(e.target.value)}
+                    className="w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3.5 py-2.5 font-mono text-sm text-white focus:border-[#3b82f6] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {loaderVersion && !loaderVersions.some((lv) => lv.id === loaderVersion) && (
+                      <option value={loaderVersion}>{loaderVersion} (Modpack)</option>
+                    )}
+                    {loaderVersions.length === 0 && !loaderVersion && (
+                      <option value="">
+                        {loadingLoaderVersions ? 'Loading available builds...' : 'Automatic (Recommended / Latest)'}
+                      </option>
+                    )}
+                    {loaderVersions.map((lv) => (
+                      <option key={lv.id} value={lv.id}>
+                        {lv.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div>
                 <label htmlFor="srv-motd" className="mb-1.5 block text-xs font-medium text-slate-300">
@@ -684,6 +778,9 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
                     <div className="text-xs text-slate-400">Software & Version</div>
                     <div className="mt-0.5 text-sm font-medium text-white">
                       {formatServerTypeLabel(type)} {version}
+                      {(type === 'FORGE' || type === 'NEOFORGE') && loaderVersion ? (
+                        <span className="ml-1.5 font-mono text-xs text-[#60a5fa]">({loaderVersion})</span>
+                      ) : null}
                     </div>
                   </div>
                   <div>

@@ -1,9 +1,10 @@
-import type {ServerType, VersionOption} from '../types.js';
+import type {LoaderVersionOption, ServerType, VersionOption} from '../types.js';
 import {detectJavaRuntime} from '../utils/security.js';
 
 const USER_AGENT = 'McServerDashboard/1.0 (+https://github.com/mcserverdashboard)';
 const STABLE_VERSION_RE = /^\d+\.\d+(\.\d+)?$/;
 const FORGE_PROMOS_URL = 'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json';
+const FORGE_MAVEN_METADATA_URL = 'https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml';
 const PAPER_V3_URL = 'https://fill.papermc.io/v3/projects/paper/versions';
 const NEOFORGE_MAVEN_URL = 'https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge';
 const NEOFORGE_LEGACY_MAVEN_URL = 'https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/forge';
@@ -24,9 +25,16 @@ const STATIC_FALLBACK: Record<ServerType, string[]> = {
   NEOFORGE: ['1.21.11', '1.21.8', '1.21.5', '1.21.4', '1.21.3', '1.21.1', '1.21', '1.20.6', '1.20.4', '1.20.2', '1.20.1'],
 };
 
+interface NeoForgeEntry {
+  stable: string | null;
+  latest: string;
+  builds: string[];
+}
+
 const cache = new Map<ServerType, {versions: VersionOption[]; fetchedAt: number; source: 'live' | 'fallback'}>();
 let forgePromosCache: {promos: Record<string, string>; fetchedAt: number} | null = null;
-let neoForgeMapCache: {versionsByMc: Map<string, {stable: string | null; latest: string}>; fetchedAt: number} | null = null;
+let forgeBuildsCache: {byMc: Map<string, string[]>; fetchedAt: number} | null = null;
+let neoForgeMapCache: {versionsByMc: Map<string, NeoForgeEntry>; fetchedAt: number} | null = null;
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const MAX_VERSION_OPTIONS = 100;
 
@@ -39,6 +47,16 @@ export function compareMcVersions(a: string, b: string): number {
     if (diff !== 0) return diff;
   }
   return 0;
+}
+
+function compareLoaderVersions(a: string, b: string): number {
+  const [baseA, preA = ''] = a.split('-', 2);
+  const [baseB, preB = ''] = b.split('-', 2);
+  const diff = compareMcVersions(baseA, baseB);
+  if (diff !== 0) return diff;
+  if (!preA && preB) return -1;
+  if (preA && !preB) return 1;
+  return preB.localeCompare(preA, undefined, {numeric: true});
 }
 
 function javaFromMinimum(minJava: number | undefined, version: string): {javaTag: string; javaLabel: string} {
@@ -74,6 +92,21 @@ function formatOptions(
   });
 }
 
+async function fetchTextWithTimeout(url: string, timeoutMs = 6000): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {'User-Agent': USER_AGENT},
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -103,6 +136,44 @@ async function loadForgePromos(): Promise<Record<string, string> | null> {
     // caller handles null
   }
   return forgePromosCache?.promos ?? null;
+}
+
+async function loadForgeAllBuilds(): Promise<Map<string, string[]> | null> {
+  if (forgeBuildsCache && Date.now() - forgeBuildsCache.fetchedAt < CACHE_TTL_MS) {
+    return forgeBuildsCache.byMc;
+  }
+  try {
+    const xml = await fetchTextWithTimeout(FORGE_MAVEN_METADATA_URL, 7000);
+    const byMc = new Map<string, string[]>();
+    const regex = /<version>([^<]+)<\/version>/g;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(xml)) !== null) {
+      const full = match[1].trim();
+      const dashIdx = full.indexOf('-');
+      if (dashIdx <= 0) continue;
+      const mc = full.slice(0, dashIdx);
+      if (!STABLE_VERSION_RE.test(mc)) continue;
+      let build = full.slice(dashIdx + 1);
+      // Old Forge versions like 1.7.10-10.13.4.1614-1.7.10 include a trailing -<mc>
+      if (build.endsWith(`-${mc}`)) {
+        build = build.slice(0, -(mc.length + 1));
+      }
+      if (!build || !/^[a-zA-Z0-9._-]+$/.test(build)) continue;
+      const list = byMc.get(mc) ?? [];
+      list.push(build);
+      byMc.set(mc, list);
+    }
+    if (byMc.size > 0) {
+      for (const [mc, list] of byMc.entries()) {
+        byMc.set(mc, Array.from(new Set(list)).sort(compareLoaderVersions));
+      }
+      forgeBuildsCache = {byMc, fetchedAt: Date.now()};
+      return byMc;
+    }
+  } catch {
+    // caller handles null
+  }
+  return forgeBuildsCache?.byMc ?? null;
 }
 
 /**
@@ -145,7 +216,7 @@ function neoForgeArtifactToMcVersion(artifactVersion: string): string | null {
   return null;
 }
 
-async function loadNeoForgeMap(): Promise<Map<string, {stable: string | null; latest: string}> | null> {
+async function loadNeoForgeMap(): Promise<Map<string, NeoForgeEntry> | null> {
   if (neoForgeMapCache && Date.now() - neoForgeMapCache.fetchedAt < CACHE_TTL_MS) {
     return neoForgeMapCache.versionsByMc;
   }
@@ -156,16 +227,19 @@ async function loadNeoForgeMap(): Promise<Map<string, {stable: string | null; la
       fetchJsonWithTimeout(NEOFORGE_LEGACY_MAVEN_URL),
     ]);
 
-    const versionsByMc = new Map<string, {stable: string | null; latest: string}>();
+    const versionsByMc = new Map<string, NeoForgeEntry>();
 
     if (legacyRes.status === 'fulfilled') {
       const legacy = legacyRes.value as {versions?: string[]};
       if (Array.isArray(legacy.versions)) {
-        const mc1201Builds = legacy.versions.filter((v) => v.startsWith('1.20.1-'));
-        const latestLegacy = mc1201Builds[mc1201Builds.length - 1];
-        if (latestLegacy) {
-          const build = latestLegacy.replace(/^1\.20\.1-/, '');
-          versionsByMc.set('1.20.1', {stable: build, latest: build});
+        const mc1201Builds = legacy.versions
+          .filter((v) => v.startsWith('1.20.1-'))
+          .map((v) => v.replace(/^1\.20\.1-/, ''))
+          .filter((v) => /^[a-zA-Z0-9._-]+$/.test(v));
+        if (mc1201Builds.length > 0) {
+          const sorted = Array.from(new Set(mc1201Builds)).sort(compareLoaderVersions);
+          const latestStable = sorted.find((v) => !v.includes('-beta') && !v.includes('-alpha')) || sorted[0];
+          versionsByMc.set('1.20.1', {stable: latestStable, latest: sorted[0], builds: sorted});
         }
       }
     }
@@ -175,9 +249,10 @@ async function loadNeoForgeMap(): Promise<Map<string, {stable: string | null; la
       if (Array.isArray(modern.versions)) {
         for (const v of modern.versions) {
           const mc = neoForgeArtifactToMcVersion(v);
-          if (!mc || !STABLE_VERSION_RE.test(mc)) continue;
+          if (!mc || !STABLE_VERSION_RE.test(mc) || !/^[a-zA-Z0-9._-]+$/.test(v)) continue;
           const isStable = !v.includes('-beta') && !v.includes('-alpha');
-          const entry = versionsByMc.get(mc) ?? {stable: null, latest: v};
+          const entry = versionsByMc.get(mc) ?? {stable: null, latest: v, builds: []};
+          entry.builds.push(v);
           entry.latest = v;
           if (isStable) entry.stable = v;
           versionsByMc.set(mc, entry);
@@ -186,6 +261,12 @@ async function loadNeoForgeMap(): Promise<Map<string, {stable: string | null; la
     }
 
     if (versionsByMc.size > 0) {
+      for (const entry of versionsByMc.values()) {
+        const sorted = Array.from(new Set(entry.builds)).sort(compareLoaderVersions);
+        entry.builds = sorted;
+        entry.latest = sorted[0] ?? entry.latest;
+        entry.stable = sorted.find((v) => !v.includes('-beta') && !v.includes('-alpha')) ?? null;
+      }
       neoForgeMapCache = {versionsByMc, fetchedAt: Date.now()};
       return versionsByMc;
     }
@@ -206,6 +287,79 @@ export async function resolveNeoForgeVersion(mcVersion: string): Promise<string 
   const entry = map.get(mcVersion);
   if (!entry) return null;
   return entry.stable || entry.latest || null;
+}
+
+/**
+ * Returns all selectable Forge or NeoForge loader builds for a given Minecraft version.
+ */
+export async function getLoaderVersions(
+  type: ServerType,
+  mcVersion: string
+): Promise<{versions: LoaderVersionOption[]; defaultVersion: string | null; source: 'live' | 'fallback'}> {
+  if (type === 'FORGE') {
+    const [promos, allBuilds] = await Promise.all([loadForgePromos(), loadForgeAllBuilds()]);
+    const recommended = promos?.[`${mcVersion}-recommended`]?.trim() || null;
+    const latest = promos?.[`${mcVersion}-latest`]?.trim() || null;
+    const rawBuilds = allBuilds?.get(mcVersion) ?? [];
+
+    let list = rawBuilds;
+    let source: 'live' | 'fallback' = rawBuilds.length > 0 ? 'live' : 'fallback';
+    if (list.length === 0) {
+      const promoOnly = [recommended, latest].filter((v): v is string => Boolean(v));
+      list = Array.from(new Set(promoOnly)).sort(compareLoaderVersions);
+      if (list.length > 0) source = 'live';
+    } else if (recommended || latest) {
+      const merged = new Set(list);
+      if (recommended) merged.add(recommended);
+      if (latest) merged.add(latest);
+      list = Array.from(merged).sort(compareLoaderVersions);
+    }
+
+    const versions: LoaderVersionOption[] = list.map((build) => {
+      const isRec = recommended === build;
+      const isLat = latest === build || (!latest && build === list[0]);
+      const tags: string[] = [];
+      if (isRec) tags.push('Recommended');
+      if (isLat) tags.push('Latest');
+      return {
+        id: build,
+        label: tags.length > 0 ? `${build} (${tags.join(', ')})` : build,
+        recommended: isRec,
+        latest: isLat,
+      };
+    });
+
+    const defaultVersion = recommended || latest || versions[0]?.id || null;
+    return {versions, defaultVersion, source};
+  }
+
+  if (type === 'NEOFORGE') {
+    const map = await loadNeoForgeMap();
+    const entry = map?.get(mcVersion);
+    if (!entry || entry.builds.length === 0) {
+      return {versions: [], defaultVersion: null, source: 'fallback'};
+    }
+    const defaultVersion = entry.stable || entry.latest || entry.builds[0] || null;
+    const versions: LoaderVersionOption[] = entry.builds.map((build) => {
+      const isBeta = build.includes('-beta') || build.includes('-alpha');
+      const isLat = build === entry.latest;
+      const isRec = Boolean(entry.stable && build === entry.stable);
+      const tags: string[] = [];
+      if (isRec) tags.push('Recommended');
+      if (isLat && !isRec) tags.push('Latest');
+      if (isBeta) tags.push('Beta');
+      return {
+        id: build,
+        label: tags.length > 0 ? `${build} (${tags.join(', ')})` : build,
+        recommended: isRec,
+        latest: isLat,
+        beta: isBeta,
+      };
+    });
+    return {versions, defaultVersion, source: 'live'};
+  }
+
+  return {versions: [], defaultVersion: null, source: 'live'};
 }
 
 interface PaperV3VersionEntry {

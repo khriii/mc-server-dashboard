@@ -23,6 +23,7 @@ db.exec(`
     name TEXT NOT NULL,
     type TEXT NOT NULL,
     version TEXT NOT NULL,
+    loader_version TEXT,
     java_tag TEXT NOT NULL,
     java_label TEXT NOT NULL,
     motd TEXT NOT NULL,
@@ -69,6 +70,11 @@ if (!userColumns.some((c) => c.name === 'token_version')) {
   db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
 }
 
+const serverColumns = db.prepare('PRAGMA table_info(servers)').all() as Array<{name: string}>;
+if (!serverColumns.some((c) => c.name === 'loader_version')) {
+  db.exec('ALTER TABLE servers ADD COLUMN loader_version TEXT');
+}
+
 export interface DbUserRow {
   id: string;
   username: string;
@@ -83,6 +89,7 @@ interface DbServerRow {
   name: string;
   type: ServerType;
   version: string;
+  loader_version: string | null;
   java_tag: string;
   java_label: string;
   motd: string;
@@ -135,6 +142,7 @@ function mapServer(row: DbServerRow): ServerRecord {
     name: row.name,
     type: row.type,
     version: row.version,
+    loaderVersion: row.loader_version ?? null,
     javaTag: row.java_tag,
     javaLabel: row.java_label,
     motd: row.motd,
@@ -260,15 +268,16 @@ export function getServerByPort(port: number): ServerRecord | undefined {
 export function insertServer(server: ServerRecord): ServerRecord {
   db.prepare(`
     INSERT INTO servers (
-      id, name, type, version, java_tag, java_label, motd, port, memory_mb, cpu_cores,
+      id, name, type, version, loader_version, java_tag, java_label, motd, port, memory_mb, cpu_cores,
       rcon_password, container_id, container_name, restart_policy, modpack_name,
       data_dir, sftp_user, sftp_password, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     server.id,
     server.name,
     server.type,
     server.version,
+    server.loaderVersion,
     server.javaTag,
     server.javaLabel,
     server.motd,
@@ -299,7 +308,7 @@ export function updateServer(id: string, patch: Partial<Omit<ServerRecord, 'id' 
   };
   db.prepare(`
     UPDATE servers SET
-      name = ?, type = ?, version = ?, java_tag = ?, java_label = ?, motd = ?,
+      name = ?, type = ?, version = ?, loader_version = ?, java_tag = ?, java_label = ?, motd = ?,
       port = ?, memory_mb = ?, cpu_cores = ?, rcon_password = ?, container_id = ?,
       container_name = ?, restart_policy = ?, modpack_name = ?, data_dir = ?,
       sftp_user = ?, sftp_password = ?, updated_at = ?
@@ -308,6 +317,7 @@ export function updateServer(id: string, patch: Partial<Omit<ServerRecord, 'id' 
     next.name,
     next.type,
     next.version,
+    next.loaderVersion,
     next.javaTag,
     next.javaLabel,
     next.motd,

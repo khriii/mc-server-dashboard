@@ -44,7 +44,7 @@ import {
 import {checkPortAvailability, findNextFreePort} from '../services/ports.js';
 import {buildHostResources, type ContainerRuntime} from '../services/runtime.js';
 import {getSftpConnectionInfo, regenerateSftpPassword, syncSftpUsersFile} from '../services/sftp.js';
-import {getMinecraftVersions} from '../services/versions.js';
+import {getLoaderVersions, getMinecraftVersions} from '../services/versions.js';
 import type {ServerRecord, ServerSummary} from '../types.js';
 import {DEFAULT_SERVER_PROPERTIES, parseProperties, updateProperties} from '../utils/properties.js';
 import {
@@ -112,6 +112,7 @@ function toServerSummary(server: ServerRecord, metrics: ServerSummary['metrics']
     name: server.name,
     type: server.type,
     version: server.version,
+    loaderVersion: server.loaderVersion ?? null,
     javaTag: server.javaTag,
     javaLabel: server.javaLabel,
     motd: server.motd,
@@ -347,6 +348,17 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     res.json({type, ...result});
   });
 
+  router.get('/versions/:type/:mcVersion/loaders', async (req, res) => {
+    const type = parseServerType(getParam(req.params.type));
+    const mcVersion = getParam(req.params.mcVersion).trim();
+    if (!/^[a-zA-Z0-9._-]+$/.test(mcVersion)) {
+      res.status(400).json({error: 'Invalid Minecraft version'});
+      return;
+    }
+    const result = await getLoaderVersions(type, mcVersion);
+    res.json({type, mcVersion, ...result});
+  });
+
   /* ---- PORTS ---- */
   router.get('/ports/next', async (req, res) => {
     try {
@@ -421,6 +433,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       name: z.string().trim().min(2).max(48),
       type: z.enum(['PAPER', 'VANILLA', 'FABRIC', 'FORGE', 'NEOFORGE']),
       version: z.string().trim().min(1).max(32).regex(/^[a-zA-Z0-9._-]+$/),
+      loaderVersion: z.string().trim().min(1).max(48).regex(/^[a-zA-Z0-9._-]+$/).nullable().optional(),
       motd: z.string().trim().max(120).default('A Minecraft Server managed by McServerDashboard'),
       memoryMb: z.number().int().min(1024),
       cpuCores: z.number().min(0.5),
@@ -505,6 +518,10 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       name: parsed.data.name,
       type: parsed.data.type,
       version: parsed.data.version,
+      loaderVersion:
+        parsed.data.type === 'FORGE' || parsed.data.type === 'NEOFORGE'
+          ? parsed.data.loaderVersion || null
+          : null,
       javaTag: java.javaTag,
       javaLabel: java.javaLabel,
       motd: parsed.data.motd || 'A Minecraft Server',

@@ -278,19 +278,19 @@ export class DockerRuntime implements ContainerRuntime {
     ];
 
     if (server.type === 'FORGE') {
-      const forgeVersion = await resolveForgeVersion(server.version);
+      const forgeVersion = server.loaderVersion || (await resolveForgeVersion(server.version));
       if (forgeVersion) {
         env.push(`FORGE_VERSION=${forgeVersion}`);
-        this.emitSystemLog(server.id, `[McServerDashboard] Resolved Forge build ${forgeVersion} for Minecraft ${server.version}.`);
+        this.emitSystemLog(server.id, `[McServerDashboard] Using Forge build ${forgeVersion} for Minecraft ${server.version}.`);
       } else {
         env.push('FORGE_VERSION=LATEST');
         this.emitSystemLog(server.id, `[McServerDashboard] Forge promotions unavailable; falling back to FORGE_VERSION=LATEST for Minecraft ${server.version}.`);
       }
     } else if (server.type === 'NEOFORGE') {
-      const neoForgeVersion = await resolveNeoForgeVersion(server.version);
+      const neoForgeVersion = server.loaderVersion || (await resolveNeoForgeVersion(server.version));
       if (neoForgeVersion) {
         env.push(`NEOFORGE_VERSION=${neoForgeVersion}`);
-        this.emitSystemLog(server.id, `[McServerDashboard] Resolved NeoForge build ${neoForgeVersion} for Minecraft ${server.version}.`);
+        this.emitSystemLog(server.id, `[McServerDashboard] Using NeoForge build ${neoForgeVersion} for Minecraft ${server.version}.`);
       } else {
         env.push('NEOFORGE_VERSION=latest');
         this.emitSystemLog(server.id, `[McServerDashboard] NeoForge Maven unavailable; falling back to NEOFORGE_VERSION=latest for Minecraft ${server.version}.`);
