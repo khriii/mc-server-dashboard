@@ -882,7 +882,23 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.post('/servers/:id/files/upload', upload.array('files', 20), (req, res) => {
+  function sanitizeRelativeUploadPath(raw: string): string {
+    const normalized = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = normalized.split('/').filter((seg) => seg.length > 0);
+    if (parts.length === 0 || parts.length > 32) {
+      throw new Error('Invalid relative upload path');
+    }
+    return parts
+      .map((seg) => {
+        if (seg === '.' || seg === '..') {
+          throw new Error('Invalid relative upload path');
+        }
+        return sanitizeFilename(seg);
+      })
+      .join('/');
+  }
+
+  router.post('/servers/:id/files/upload', upload.array('files', 200), (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
     const cleanupUploaded = () => {
       for (const file of files) fs.unlink(file.path, () => {});
@@ -896,15 +912,45 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       const targetRel = typeof req.body?.path === 'string' ? req.body.path : '';
       const targetDir = resolveSafePath(server.dataDir, targetRel);
       fs.mkdirSync(targetDir, {recursive: true});
+
+      const rawRelPaths = req.body?.relativePaths;
+      const relPaths: string[] = Array.isArray(rawRelPaths)
+        ? rawRelPaths.filter((v): v is string => typeof v === 'string')
+        : typeof rawRelPaths === 'string'
+          ? [rawRelPaths]
+          : [];
+
+      const rawEmptyDirs = req.body?.emptyDirs;
+      let emptyDirs: string[] = [];
+      if (typeof rawEmptyDirs === 'string' && rawEmptyDirs.trim().startsWith('[')) {
+        const parsed = JSON.parse(rawEmptyDirs) as unknown;
+        if (Array.isArray(parsed)) {
+          emptyDirs = parsed.filter((v): v is string => typeof v === 'string').slice(0, 500);
+        }
+      } else if (Array.isArray(rawEmptyDirs)) {
+        emptyDirs = rawEmptyDirs.filter((v): v is string => typeof v === 'string').slice(0, 500);
+      }
+
+      const createdDirs: string[] = [];
+      for (const rawDir of emptyDirs) {
+        const safeRelDir = sanitizeRelativeUploadPath(rawDir);
+        const destDir = resolveSafePath(targetDir, safeRelDir);
+        fs.mkdirSync(destDir, {recursive: true});
+        createdDirs.push(safeRelDir);
+      }
+
       const saved: string[] = [];
-      for (const file of files) {
-        const safeName = sanitizeFilename(file.originalname);
-        const dest = resolveSafePath(targetDir, safeName);
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const rawRel = relPaths[i];
+        const safeRel = rawRel ? sanitizeRelativeUploadPath(rawRel) : sanitizeFilename(file.originalname);
+        const dest = resolveSafePath(targetDir, safeRel);
+        fs.mkdirSync(path.dirname(dest), {recursive: true});
         fs.copyFileSync(file.path, dest);
         fs.unlink(file.path, () => {});
-        saved.push(safeName);
+        saved.push(safeRel);
       }
-      res.json({ok: true, files: saved});
+      res.json({ok: true, files: saved, directories: createdDirs});
     } catch (err) {
       cleanupUploaded();
       res.status(400).json({error: (err as Error).message});

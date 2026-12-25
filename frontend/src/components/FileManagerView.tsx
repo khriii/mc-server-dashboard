@@ -57,15 +57,74 @@ function detectEditorLanguage(name: string): 'properties' | 'json' | 'yaml' | 'p
   return 'plain';
 }
 
+interface UploadItem {
+  file: File;
+  relativePath: string;
+}
+
+const UPLOAD_BATCH_SIZE = 50;
+
+function readAllDirectoryEntries(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
+  return new Promise((resolve, reject) => {
+    const all: FileSystemEntry[] = [];
+    const readNext = () => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(all);
+            return;
+          }
+          all.push(...batch);
+          readNext();
+        },
+        (err) => reject(err)
+      );
+    };
+    readNext();
+  });
+}
+
+function readFileEntry(entry: FileSystemFileEntry): Promise<File> {
+  return new Promise((resolve, reject) => {
+    entry.file(resolve, reject);
+  });
+}
+
+async function collectDroppedEntry(
+  entry: FileSystemEntry,
+  prefix: string,
+  files: UploadItem[],
+  emptyDirs: string[]
+): Promise<void> {
+  const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+  if (entry.isFile) {
+    const file = await readFileEntry(entry as FileSystemFileEntry);
+    files.push({file, relativePath: relPath});
+    return;
+  }
+  if (entry.isDirectory) {
+    const children = await readAllDirectoryEntries((entry as FileSystemDirectoryEntry).createReader());
+    if (children.length === 0) {
+      emptyDirs.push(relPath);
+      return;
+    }
+    for (const child of children) {
+      await collectDroppedEntry(child, relPath, files, emptyDirs);
+    }
+  }
+}
+
 export function FileManagerView({server}: FileManagerViewProps) {
   const {notify} = useToast();
   const uploadRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
 
   const [currentPath, setCurrentPath] = useState('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
 
   const [sftp, setSftp] = useState<SftpCredentials | null>(null);
   const [showSftpPass, setShowSftpPass] = useState(false);
@@ -133,36 +192,119 @@ export function FileManagerView({server}: FileManagerViewProps) {
 
   const breadcrumbs = currentPath ? currentPath.split('/').filter(Boolean) : [];
 
-  async function uploadFiles(fileList: FileList | File[]) {
-    if (!server || fileList.length === 0) return;
+  async function uploadItems(items: UploadItem[], emptyDirs: string[] = []) {
+    if (!server || (items.length === 0 && emptyDirs.length === 0)) return;
     setUploading(true);
+    const total = items.length;
     try {
-      const form = new FormData();
-      form.append('path', currentPath);
-      Array.from(fileList).forEach((f) => form.append('files', f));
-      await apiRequest(`/api/servers/${server.id}/files/upload`, {
-        method: 'POST',
-        body: form,
-      });
-      notify(`Uploaded ${fileList.length} file${fileList.length > 1 ? 's' : ''}`, 'success');
+      if (items.length === 0 && emptyDirs.length > 0) {
+        setUploadProgress(`Creating ${emptyDirs.length} folder${emptyDirs.length > 1 ? 's' : ''}...`);
+        const form = new FormData();
+        form.append('path', currentPath);
+        form.append('emptyDirs', JSON.stringify(emptyDirs));
+        await apiRequest(`/api/servers/${server.id}/files/upload`, {
+          method: 'POST',
+          body: form,
+        });
+      } else {
+        let sent = 0;
+        for (let i = 0; i < items.length; i += UPLOAD_BATCH_SIZE) {
+          const batch = items.slice(i, i + UPLOAD_BATCH_SIZE);
+          if (total > UPLOAD_BATCH_SIZE) {
+            setUploadProgress(`Uploading ${sent}/${total}...`);
+          }
+          const form = new FormData();
+          form.append('path', currentPath);
+          if (i === 0 && emptyDirs.length > 0) {
+            form.append('emptyDirs', JSON.stringify(emptyDirs));
+          }
+          for (const item of batch) {
+            form.append('files', item.file);
+            form.append('relativePaths', item.relativePath);
+          }
+          await apiRequest(`/api/servers/${server.id}/files/upload`, {
+            method: 'POST',
+            body: form,
+          });
+          sent += batch.length;
+        }
+      }
+      const parts: string[] = [];
+      if (total > 0) parts.push(`${total} file${total > 1 ? 's' : ''}`);
+      if (emptyDirs.length > 0) parts.push(`${emptyDirs.length} empty folder${emptyDirs.length > 1 ? 's' : ''}`);
+      notify(`Uploaded ${parts.join(' and ')}`, 'success');
       await loadDirectory(currentPath);
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Upload failed', 'error');
     } finally {
       setUploading(false);
+      setUploadProgress(null);
       if (uploadRef.current) uploadRef.current.value = '';
     }
   }
 
   function handleFileInput(e: ChangeEvent<HTMLInputElement>) {
-    if (e.target.files) void uploadFiles(e.target.files);
+    if (!e.target.files?.length) return;
+    const items: UploadItem[] = Array.from(e.target.files).map((f) => ({
+      file: f,
+      relativePath: f.name,
+    }));
+    void uploadItems(items);
   }
 
-  function handleDrop(e: DragEvent) {
+  function handleDragEnter(e: DragEvent) {
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
     e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  }
+
+  function handleDragOver(e: DragEvent) {
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  }
+
+  function handleDragLeave(e: DragEvent) {
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragActive(false);
+    }
+  }
+
+  async function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    dragDepthRef.current = 0;
     setDragActive(false);
-    if (e.dataTransfer.files?.length) {
-      void uploadFiles(e.dataTransfer.files);
+
+    // Capture FileSystemEntry handles synchronously before DataTransfer clears on await
+    const droppedEntries: FileSystemEntry[] = [];
+    const dataItems = Array.from(e.dataTransfer.items || []);
+    for (const item of dataItems) {
+      if (item.kind !== 'file') continue;
+      const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+      if (entry) droppedEntries.push(entry);
+    }
+    const fallbackFiles = Array.from(e.dataTransfer.files || []);
+
+    if (droppedEntries.length > 0) {
+      const files: UploadItem[] = [];
+      const emptyDirs: string[] = [];
+      try {
+        for (const entry of droppedEntries) {
+          await collectDroppedEntry(entry, '', files, emptyDirs);
+        }
+        await uploadItems(files, emptyDirs);
+      } catch {
+        notify('Could not read one or more dropped folders', 'error');
+      }
+      return;
+    }
+
+    if (fallbackFiles.length > 0) {
+      await uploadItems(fallbackFiles.map((f) => ({file: f, relativePath: f.name})));
     }
   }
 
@@ -314,7 +456,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
             onClick={() => uploadRef.current?.click()}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#2563eb] disabled:opacity-50"
           >
-            <Upload size={14} /> {uploading ? 'Uploading...' : 'Upload Files'}
+            <Upload size={14} /> {uploadProgress || (uploading ? 'Uploading...' : 'Upload Files')}
           </button>
         </div>
       </div>
@@ -434,16 +576,23 @@ export function FileManagerView({server}: FileManagerViewProps) {
 
       {/* File Browser Card */}
       <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragActive(true);
-        }}
-        onDragLeave={() => setDragActive(false)}
-        onDrop={handleDrop}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={(e) => void handleDrop(e)}
         className={`relative overflow-hidden rounded-2xl border bg-[#1e2129] transition-colors ${
           dragActive ? 'border-[#3b82f6] bg-[#3b82f6]/5' : 'border-[#2c313c]'
         }`}
       >
+        {dragActive && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[#14171e]/85 backdrop-blur-[1px]">
+            <Upload size={28} className="text-[#60a5fa]" />
+            <p className="text-sm font-medium text-white">Drop files or folders to upload</p>
+            <p className="font-mono text-xs text-slate-400">
+              {currentPath ? `/data/${currentPath}` : '/data'}
+            </p>
+          </div>
+        )}
         {/* Breadcrumb toolbar */}
         <div className="flex items-center justify-between gap-3 border-b border-[#2c313c] px-5 py-3.5">
           <div className="flex flex-wrap items-center gap-1.5 text-sm">
@@ -489,7 +638,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
           <div className="p-8 text-center text-sm text-slate-400">Loading directory...</div>
         ) : entries.length === 0 ? (
           <div className="px-6 py-14 text-center text-sm text-slate-400">
-            This folder is empty. Drag and drop files here to upload.
+            This folder is empty. Drag and drop files or folders here to upload.
           </div>
         ) : (
           <div className="overflow-x-auto">
