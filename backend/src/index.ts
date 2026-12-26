@@ -5,12 +5,13 @@ import cookieParser from 'cookie-parser';
 import express from 'express';
 import {Server as SocketIOServer} from 'socket.io';
 import {config} from './config.js';
-import {findUserById, getServerById, listServers, seedAdminFromEnv} from './db.js';
+import {findUserById, getServerById, listServers, mapUser, seedAdminFromEnv} from './db.js';
 import {parseCookies, requireCsrfProtection, verifySessionToken} from './middleware/auth.js';
 import {createApiRouter} from './routes/api.js';
 import {startBackupScheduler} from './services/backups.js';
 import {buildHostResources, createRuntime, type LogStreamHandle} from './services/runtime.js';
 import {syncSftpUsersFile} from './services/sftp.js';
+import {canAccessServer, hasPermission} from './types.js';
 import {isOriginAllowedForHost, sanitizeCommand, sanitizeId} from './utils/security.js';
 
 export async function startServer(): Promise<void> {
@@ -77,13 +78,31 @@ export async function startServer(): Promise<void> {
     next();
   });
 
-  // Broadcast live status transitions
+  function getFreshSocketUser(socket: {data: Record<string, unknown>}) {
+    const userPayload = socket.data.user as {sub: string; tv: number} | undefined;
+    if (!userPayload) return null;
+    const dbUser = findUserById(userPayload.sub);
+    if (!dbUser || dbUser.token_version !== userPayload.tv) return null;
+    return mapUser(dbUser);
+  }
+
+  function emitScopedStatus(serverId: string, status: string): void {
+    for (const socket of io.sockets.sockets.values()) {
+      const fresh = getFreshSocketUser(socket);
+      if (fresh && canAccessServer(fresh, serverId)) {
+        socket.emit('server:status', {serverId, status});
+      }
+    }
+  }
+
+  // Broadcast live status transitions only to authorized sockets
   runtime.onStatusChange((serverId, status) => {
-    io.emit('server:status', {serverId, status});
+    emitScopedStatus(serverId, status);
   });
 
   // Active log stream per server room
   const roomStreams = new Map<string, {handle: LogStreamHandle; count: number}>();
+  const socketJoinedRooms = new Map<string, Set<string>>();
 
   function retainLogStream(serverId: string): void {
     const existing = roomStreams.get(serverId);
@@ -109,12 +128,49 @@ export async function startServer(): Promise<void> {
     }
   }
 
+  function enforceSocketAccess(userId: string, deleted = false): void {
+    for (const socket of io.sockets.sockets.values()) {
+      const userPayload = socket.data.user as {sub: string; tv: number} | undefined;
+      if (!userPayload || userPayload.sub !== userId) continue;
+      if (deleted) {
+        socket.disconnect(true);
+        continue;
+      }
+      const fresh = getFreshSocketUser(socket);
+      if (!fresh) {
+        socket.disconnect(true);
+        continue;
+      }
+      const rooms = socketJoinedRooms.get(socket.id);
+      if (rooms) {
+        for (const serverId of Array.from(rooms)) {
+          if (!canAccessServer(fresh, serverId) || !hasPermission(fresh, 'console.view')) {
+            rooms.delete(serverId);
+            socket.leave(`console:${serverId}`);
+            releaseLogStream(serverId);
+          }
+        }
+      }
+      socket.emit('auth:refresh');
+    }
+  }
+
   io.on('connection', (socket) => {
     const joinedRooms = new Set<string>();
+    socketJoinedRooms.set(socket.id, joinedRooms);
     const commandHits: number[] = [];
 
     socket.on('console:join', async (rawId: string) => {
+      const fresh = getFreshSocketUser(socket);
+      if (!fresh) {
+        socket.disconnect(true);
+        return;
+      }
       const serverId = sanitizeId(String(rawId || ''));
+      if (!canAccessServer(fresh, serverId) || !hasPermission(fresh, 'console.view')) {
+        socket.emit('console:denied', {serverId, error: 'Permission denied'});
+        return;
+      }
       const server = getServerById(serverId);
       if (!server) return;
 
@@ -140,9 +196,8 @@ export async function startServer(): Promise<void> {
 
     socket.on('console:command', async (payload: {serverId?: string; command?: string}, ack?: (res: {ok: boolean; error?: string; output?: string}) => void) => {
       try {
-        const userPayload = socket.data.user as {sub: string; tv: number} | undefined;
-        const dbUser = userPayload ? findUserById(userPayload.sub) : undefined;
-        if (!userPayload || !dbUser || dbUser.token_version !== userPayload.tv) {
+        const fresh = getFreshSocketUser(socket);
+        if (!fresh) {
           ack?.({ok: false, error: 'Session expired. Please sign in again.'});
           socket.disconnect(true);
           return;
@@ -158,6 +213,10 @@ export async function startServer(): Promise<void> {
         commandHits.push(now);
 
         const serverId = sanitizeId(String(payload?.serverId || ''));
+        if (!canAccessServer(fresh, serverId) || !hasPermission(fresh, 'console.command')) {
+          ack?.({ok: false, error: 'Permission denied'});
+          return;
+        }
         const server = getServerById(serverId);
         if (!server) {
           ack?.({ok: false, error: 'Server not found'});
@@ -176,27 +235,48 @@ export async function startServer(): Promise<void> {
         releaseLogStream(serverId);
       }
       joinedRooms.clear();
+      socketJoinedRooms.delete(socket.id);
     });
   });
 
-  // Periodic live metrics broadcast when clients are connected
+  // Periodic live metrics broadcast scoped per socket user access
   const metricsTimer = setInterval(async () => {
     if (io.engine.clientsCount === 0) return;
     try {
       const records = listServers();
-      const metricsMap: Record<string, Awaited<ReturnType<typeof runtime.getServerMetrics>>> = {};
-      const hostInput: Array<{memoryMb: number; metrics: Awaited<ReturnType<typeof runtime.getServerMetrics>>}> = [];
+      const metricsById = new Map<string, Awaited<ReturnType<typeof runtime.getServerMetrics>>>();
+      const memoryById = new Map<string, number>();
 
       await Promise.all(
         records.map(async (srv) => {
           const metrics = await runtime.getServerMetrics(srv);
-          metricsMap[srv.id] = metrics;
-          hostInput.push({memoryMb: srv.memoryMb, metrics});
+          metricsById.set(srv.id, metrics);
+          memoryById.set(srv.id, srv.memoryMb);
         })
       );
 
-      const host = await buildHostResources(runtime, hostInput);
-      io.emit('metrics:update', {metricsMap, host});
+      for (const socket of io.sockets.sockets.values()) {
+        const fresh = getFreshSocketUser(socket);
+        if (!fresh) {
+          socket.disconnect(true);
+          continue;
+        }
+        const isAdmin = fresh.role === 'admin';
+        const scopedMap: Record<string, Awaited<ReturnType<typeof runtime.getServerMetrics>>> = {};
+        const scopedHostInput: Array<{memoryMb: number; metrics: Awaited<ReturnType<typeof runtime.getServerMetrics>>}> = [];
+        for (const srv of records) {
+          if (!canAccessServer(fresh, srv.id)) continue;
+          const m = metricsById.get(srv.id);
+          if (!m) continue;
+          scopedMap[srv.id] = m;
+          scopedHostInput.push({memoryMb: memoryById.get(srv.id) || 0, metrics: m});
+        }
+        const host = await buildHostResources(runtime, scopedHostInput);
+        socket.emit('metrics:update', {
+          metricsMap: scopedMap,
+          host: isAdmin ? host : {...host, dataDir: '/data'},
+        });
+      }
     } catch {
       // keep interval alive
     }
@@ -205,9 +285,13 @@ export async function startServer(): Promise<void> {
 
   app.use(
     '/api',
-    createApiRouter(runtime, (id, status) => {
-      io.emit('server:status', {serverId: id, status});
-    })
+    createApiRouter(
+      runtime,
+      (id, status) => {
+        emitScopedStatus(id, status);
+      },
+      enforceSocketAccess
+    )
   );
 
   app.use('/api', (err: Error & {status?: number; code?: string}, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

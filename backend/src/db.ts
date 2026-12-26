@@ -1,7 +1,17 @@
 import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import {config} from './config.js';
-import type {BackupRecord, BackupSettings, ServerRecord, ServerType, UserRecord, UserRole} from './types.js';
+import {
+  normalizeAllowedServerIds,
+  normalizePermissions,
+  type BackupRecord,
+  type BackupSettings,
+  type ServerRecord,
+  type ServerType,
+  type UserPermissions,
+  type UserRecord,
+  type UserRole,
+} from './types.js';
 import {decryptValue, encryptValue, hashPassword} from './utils/security.js';
 
 const db = new Database(config.dbPath);
@@ -15,6 +25,8 @@ db.exec(`
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin',
     token_version INTEGER NOT NULL DEFAULT 0,
+    permissions_json TEXT,
+    allowed_server_ids_json TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -64,10 +76,16 @@ db.exec(`
   );
 `);
 
-// Safe schema migration for existing databases created before token_version
+// Safe schema migrations for existing databases
 const userColumns = db.prepare('PRAGMA table_info(users)').all() as Array<{name: string}>;
 if (!userColumns.some((c) => c.name === 'token_version')) {
   db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0');
+}
+if (!userColumns.some((c) => c.name === 'permissions_json')) {
+  db.exec('ALTER TABLE users ADD COLUMN permissions_json TEXT');
+}
+if (!userColumns.some((c) => c.name === 'allowed_server_ids_json')) {
+  db.exec('ALTER TABLE users ADD COLUMN allowed_server_ids_json TEXT');
 }
 
 const serverColumns = db.prepare('PRAGMA table_info(servers)').all() as Array<{name: string}>;
@@ -81,6 +99,8 @@ export interface DbUserRow {
   password_hash: string;
   role: UserRole;
   token_version: number;
+  permissions_json: string | null;
+  allowed_server_ids_json: string | null;
   created_at: string;
 }
 
@@ -127,11 +147,34 @@ interface DbBackupSettingsRow {
   updated_at: string;
 }
 
-function mapUser(row: DbUserRow): UserRecord {
+export function parseUserPermissions(role: UserRole, raw: string | null | undefined): UserPermissions {
+  if (role === 'admin') return normalizePermissions('admin');
+  if (!raw) return normalizePermissions(role);
+  try {
+    return normalizePermissions(role, JSON.parse(raw) as Record<string, unknown>);
+  } catch {
+    return normalizePermissions(role);
+  }
+}
+
+export function parseAllowedServerIds(role: UserRole, raw: string | null | undefined): string[] | null {
+  if (role === 'admin') return null;
+  if (raw === null || raw === undefined) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? normalizeAllowedServerIds(role, parsed as string[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function mapUser(row: DbUserRow): UserRecord {
   return {
     id: row.id,
     username: row.username,
     role: row.role,
+    permissions: parseUserPermissions(row.role, row.permissions_json),
+    allowedServerIds: parseAllowedServerIds(row.role, row.allowed_server_ids_json),
     createdAt: row.created_at,
   };
 }
@@ -215,18 +258,81 @@ export function findUserById(id: string): DbUserRow | undefined {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUserRow | undefined;
 }
 
+export function countAdmins(): number {
+  const row = db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'").get() as {count: number};
+  return row.count;
+}
+
 export function listUsers(): UserRecord[] {
-  const rows = db.prepare('SELECT id, username, role, created_at FROM users ORDER BY created_at ASC').all() as DbUserRow[];
+  const rows = db
+    .prepare('SELECT id, username, role, permissions_json, allowed_server_ids_json, created_at FROM users ORDER BY created_at ASC')
+    .all() as DbUserRow[];
   return rows.map(mapUser);
 }
 
-export function createUser(username: string, password: string, role: UserRole = 'user'): UserRecord {
+export function createUser(
+  username: string,
+  password: string,
+  role: UserRole = 'user',
+  permissions?: Partial<Record<string, unknown>> | null,
+  allowedServerIds?: string[] | null
+): UserRecord {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
+  const normalizedPerms = normalizePermissions(role, permissions);
+  const normalizedServers = normalizeAllowedServerIds(role, allowedServerIds);
+  const permsJson = role === 'admin' ? null : JSON.stringify(normalizedPerms);
+  const serversJson = role === 'admin' || normalizedServers === null ? null : JSON.stringify(normalizedServers);
   db.prepare(
-    'INSERT INTO users (id, username, password_hash, role, token_version, created_at) VALUES (?, ?, ?, ?, 0, ?)'
-  ).run(id, username, hashPassword(password), role, now);
-  return {id, username, role, createdAt: now};
+    'INSERT INTO users (id, username, password_hash, role, token_version, permissions_json, allowed_server_ids_json, created_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?)'
+  ).run(id, username, hashPassword(password), role, permsJson, serversJson, now);
+  return {
+    id,
+    username,
+    role,
+    permissions: normalizedPerms,
+    allowedServerIds: normalizedServers,
+    createdAt: now,
+  };
+}
+
+export function updateUserAccess(
+  id: string,
+  patch: {
+    role?: UserRole;
+    permissions?: Partial<Record<string, unknown>> | null;
+    allowedServerIds?: string[] | null;
+  }
+): UserRecord | null {
+  const current = findUserById(id);
+  if (!current) return null;
+  const nextRole: UserRole = patch.role ?? current.role;
+  const currentPerms = parseUserPermissions(current.role, current.permissions_json);
+  const currentServers = parseAllowedServerIds(current.role, current.allowed_server_ids_json);
+
+  const nextPerms =
+    nextRole === 'admin'
+      ? normalizePermissions('admin')
+      : patch.permissions !== undefined
+        ? normalizePermissions(nextRole, {...currentPerms, ...patch.permissions})
+        : normalizePermissions(nextRole, currentPerms);
+
+  const nextServers =
+    nextRole === 'admin'
+      ? null
+      : patch.allowedServerIds !== undefined
+        ? normalizeAllowedServerIds(nextRole, patch.allowedServerIds)
+        : normalizeAllowedServerIds(nextRole, currentServers);
+
+  const permsJson = nextRole === 'admin' ? null : JSON.stringify(nextPerms);
+  const serversJson = nextRole === 'admin' || nextServers === null ? null : JSON.stringify(nextServers);
+
+  db.prepare(
+    'UPDATE users SET role = ?, permissions_json = ?, allowed_server_ids_json = ? WHERE id = ?'
+  ).run(nextRole, permsJson, serversJson, id);
+
+  const updated = findUserById(id);
+  return updated ? mapUser(updated) : null;
 }
 
 export const claimInitialAdmin = db.transaction((username: string, password: string): UserRecord | null => {

@@ -2,10 +2,136 @@ export type ServerType = 'PAPER' | 'VANILLA' | 'FABRIC' | 'FORGE' | 'NEOFORGE';
 export type ServerStatus = 'online' | 'starting' | 'stopping' | 'offline' | 'error';
 export type UserRole = 'admin' | 'user';
 
+export const PERMISSION_KEYS = [
+  'servers.create',
+  'servers.delete',
+  'servers.power',
+  'servers.edit',
+  'servers.resources',
+  'console.view',
+  'console.command',
+  'files.view',
+  'files.write',
+  'files.delete',
+  'sftp.view',
+  'sftp.manage',
+  'config.view',
+  'config.edit',
+  'backups.view',
+  'backups.create',
+  'backups.restore',
+  'backups.delete',
+] as const;
+
+export type PermissionKey = (typeof PERMISSION_KEYS)[number];
+export type UserPermissions = Record<PermissionKey, boolean>;
+
+export const ADMIN_PERMISSIONS: UserPermissions = {
+  'servers.create': true,
+  'servers.delete': true,
+  'servers.power': true,
+  'servers.edit': true,
+  'servers.resources': true,
+  'console.view': true,
+  'console.command': true,
+  'files.view': true,
+  'files.write': true,
+  'files.delete': true,
+  'sftp.view': true,
+  'sftp.manage': true,
+  'config.view': true,
+  'config.edit': true,
+  'backups.view': true,
+  'backups.create': true,
+  'backups.restore': true,
+  'backups.delete': true,
+};
+
+export const DEFAULT_USER_PERMISSIONS: UserPermissions = {
+  'servers.create': false,
+  'servers.delete': false,
+  'servers.power': true,
+  'servers.edit': false,
+  'servers.resources': false,
+  'console.view': true,
+  'console.command': true,
+  'files.view': true,
+  'files.write': false,
+  'files.delete': false,
+  'sftp.view': false,
+  'sftp.manage': false,
+  'config.view': true,
+  'config.edit': false,
+  'backups.view': true,
+  'backups.create': false,
+  'backups.restore': false,
+  'backups.delete': false,
+};
+
+export function normalizePermissions(
+  role: UserRole,
+  input?: Partial<Record<string, unknown>> | null
+): UserPermissions {
+  if (role === 'admin') {
+    return {...ADMIN_PERMISSIONS};
+  }
+  const result = {...DEFAULT_USER_PERMISSIONS};
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    for (const key of PERMISSION_KEYS) {
+      if (typeof input[key] === 'boolean') {
+        result[key] = input[key] as boolean;
+      }
+    }
+  }
+  return result;
+}
+
+export function normalizeAllowedServerIds(
+  role: UserRole,
+  input?: string[] | null
+): string[] | null {
+  if (role === 'admin') return null;
+  if (input === null || input === undefined) return null;
+  if (!Array.isArray(input)) return null;
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const id of input) {
+    if (typeof id !== 'string') continue;
+    const trimmed = id.trim();
+    if (!trimmed || !/^[a-zA-Z0-9_-]{1,64}$/.test(trimmed)) continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+  }
+  return cleaned;
+}
+
+export interface UserAccessSubject {
+  role: UserRole;
+  permissions: UserPermissions;
+  allowedServerIds: string[] | null;
+}
+
+export function hasPermission(user: UserAccessSubject | undefined | null, perm: PermissionKey): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  return user.permissions[perm] === true;
+}
+
+export function canAccessServer(user: UserAccessSubject | undefined | null, serverId: string): boolean {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (user.allowedServerIds === null) return true;
+  return user.allowedServerIds.includes(serverId);
+}
+
 export interface UserRecord {
   id: string;
   username: string;
   role: UserRole;
+  permissions: UserPermissions;
+  allowedServerIds: string[] | null;
   createdAt: string;
 }
 

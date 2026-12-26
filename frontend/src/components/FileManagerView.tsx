@@ -29,6 +29,11 @@ import {useToast} from './ToastProvider';
 
 interface FileManagerViewProps {
   server: ServerSummary | null;
+  canViewFiles?: boolean;
+  canWriteFiles?: boolean;
+  canDeleteFiles?: boolean;
+  canViewSftp?: boolean;
+  canManageSftp?: boolean;
 }
 
 const EDITABLE_EXTENSIONS = new Set([
@@ -139,7 +144,14 @@ async function collectDroppedEntry(
   }
 }
 
-export function FileManagerView({server}: FileManagerViewProps) {
+export function FileManagerView({
+  server,
+  canViewFiles = true,
+  canWriteFiles = true,
+  canDeleteFiles = true,
+  canViewSftp = true,
+  canManageSftp = true,
+}: FileManagerViewProps) {
   const {notify} = useToast();
   const uploadRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
@@ -201,11 +213,19 @@ export function FileManagerView({server}: FileManagerViewProps) {
       setSftp(null);
       return;
     }
-    void loadDirectory('', serverId);
-    apiRequest<SftpCredentials>(`/api/servers/${serverId}/sftp`)
-      .then((res) => setSftp(res))
-      .catch(() => setSftp(null));
-  }, [serverId, loadDirectory]);
+    if (canViewFiles) {
+      void loadDirectory('', serverId);
+    } else {
+      setEntries([]);
+    }
+    if (canViewSftp) {
+      apiRequest<SftpCredentials>(`/api/servers/${serverId}/sftp`)
+        .then((res) => setSftp(res))
+        .catch(() => setSftp(null));
+    } else {
+      setSftp(null);
+    }
+  }, [serverId, canViewFiles, canViewSftp, loadDirectory]);
 
   // Prevent browser from navigating away if user drops a file/folder slightly outside the drop zone
   useEffect(() => {
@@ -294,6 +314,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
   }
 
   function handleDragEnter(e: DragEvent) {
+    if (!canWriteFiles) return;
     if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
     e.preventDefault();
     dragDepthRef.current += 1;
@@ -301,12 +322,14 @@ export function FileManagerView({server}: FileManagerViewProps) {
   }
 
   function handleDragOver(e: DragEvent) {
+    if (!canWriteFiles) return;
     if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
   }
 
   function handleDragLeave(e: DragEvent) {
+    if (!canWriteFiles) return;
     if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
     e.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
@@ -319,6 +342,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
+    if (!canWriteFiles) return;
     if (uploading) {
       notify('An upload is already in progress', 'info');
       return;
@@ -491,27 +515,30 @@ export function FileManagerView({server}: FileManagerViewProps) {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <input ref={uploadRef} type="file" multiple onChange={handleFileInput} className="hidden" />
-          <button
-            type="button"
-            onClick={() => setMkdirOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#1e2129] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732]"
-          >
-            <FolderPlus size={14} /> New Folder
-          </button>
-          <button
-            type="button"
-            disabled={uploading}
-            onClick={() => uploadRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#2563eb] disabled:opacity-50"
-          >
-            <Upload size={14} /> {uploadProgress || (uploading ? 'Uploading...' : 'Upload Files')}
-          </button>
-        </div>
+        {canViewFiles && canWriteFiles && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input ref={uploadRef} type="file" multiple onChange={handleFileInput} className="hidden" />
+            <button
+              type="button"
+              onClick={() => setMkdirOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#1e2129] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732]"
+            >
+              <FolderPlus size={14} /> New Folder
+            </button>
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => uploadRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-[#2563eb] disabled:opacity-50"
+            >
+              <Upload size={14} /> {uploadProgress || (uploading ? 'Uploading...' : 'Upload Files')}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Prominent SFTP Connection Card */}
+      {canViewSftp && (
       <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -545,15 +572,17 @@ export function FileManagerView({server}: FileManagerViewProps) {
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            disabled={rotatingSftp}
-            onClick={() => void handleRegenerateSftp()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#181b22] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732] disabled:opacity-50"
-          >
-            <RefreshCw size={13} className={rotatingSftp ? 'animate-spin' : ''} />
-            Regenerate Password
-          </button>
+          {canManageSftp && (
+            <button
+              type="button"
+              disabled={rotatingSftp}
+              onClick={() => void handleRegenerateSftp()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#181b22] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732] disabled:opacity-50"
+            >
+              <RefreshCw size={13} className={rotatingSftp ? 'animate-spin' : ''} />
+              Regenerate Password
+            </button>
+          )}
         </div>
 
         {sftp ? (
@@ -623,8 +652,10 @@ export function FileManagerView({server}: FileManagerViewProps) {
           <div className="text-xs text-slate-400">Loading SFTP credentials...</div>
         )}
       </div>
+      )}
 
       {/* File Browser Card */}
+      {canViewFiles && (
       <div
         onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
@@ -735,7 +766,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
                       </td>
                       <td className="px-5 py-3">
                         <div className="flex items-center justify-end gap-1">
-                          {isZip && (
+                          {isZip && canWriteFiles && (
                             <button
                               type="button"
                               onClick={() => void handleExtract(entry)}
@@ -755,27 +786,31 @@ export function FileManagerView({server}: FileManagerViewProps) {
                               <Download size={14} />
                             </a>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenameTarget(entry);
-                              setRenameDraft(entry.name);
-                            }}
-                            title="Rename"
-                            aria-label={`Rename ${entry.name}`}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(entry)}
-                            title="Delete"
-                            aria-label={`Delete ${entry.name}`}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-[#ef4444]/10 hover:text-[#ef4444]"
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          {canWriteFiles && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenameTarget(entry);
+                                setRenameDraft(entry.name);
+                              }}
+                              title="Rename"
+                              aria-label={`Rename ${entry.name}`}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+                            >
+                              <Pencil size={14} />
+                            </button>
+                          )}
+                          {canDeleteFiles && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(entry)}
+                              title="Delete"
+                              aria-label={`Delete ${entry.name}`}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-[#ef4444]/10 hover:text-[#ef4444]"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -795,6 +830,7 @@ export function FileManagerView({server}: FileManagerViewProps) {
           </div>
         )}
       </div>
+      )}
 
       {/* Inline File Editor Modal */}
       {editingFile && (() => {
@@ -829,14 +865,16 @@ export function FileManagerView({server}: FileManagerViewProps) {
                   <p className="truncate font-mono text-xs text-slate-400">/{editingFile.path}</p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={savingFile}
-                    onClick={() => void saveEditedFile()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#16a34a] disabled:opacity-50"
-                  >
-                    <Save size={14} /> {savingFile ? 'Saving...' : 'Save File'}
-                  </button>
+                  {canWriteFiles && (
+                    <button
+                      type="button"
+                      disabled={savingFile}
+                      onClick={() => void saveEditedFile()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#16a34a] disabled:opacity-50"
+                    >
+                      <Save size={14} /> {savingFile ? 'Saving...' : 'Save File'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setEditorMaximized((v) => !v)}
@@ -864,8 +902,14 @@ export function FileManagerView({server}: FileManagerViewProps) {
                   value={editingFile.content}
                   language={detectEditorLanguage(editingFile.name)}
                   fillParent
-                  onSaveShortcut={() => void saveEditedFile()}
-                  onChange={(next) => setEditingFile((prev) => (prev ? {...prev, content: next} : null))}
+                  readOnly={!canWriteFiles}
+                  onSaveShortcut={() => {
+                    if (canWriteFiles) void saveEditedFile();
+                  }}
+                  onChange={(next) => {
+                    if (!canWriteFiles) return;
+                    setEditingFile((prev) => (prev ? {...prev, content: next} : null));
+                  }}
                 />
               </div>
             </div>

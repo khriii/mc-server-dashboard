@@ -1,8 +1,8 @@
 import type {NextFunction, Request, Response} from 'express';
 import jwt from 'jsonwebtoken';
 import {config} from '../config.js';
-import {findUserById} from '../db.js';
-import type {UserRole} from '../types.js';
+import {findUserById, mapUser} from '../db.js';
+import {hasPermission, type PermissionKey, type UserPermissions, type UserRole} from '../types.js';
 import {verifyRequestOrigin} from '../utils/security.js';
 
 export interface AuthPayload {
@@ -12,10 +12,15 @@ export interface AuthPayload {
   tv: number;
 }
 
+export interface RequestUser extends AuthPayload {
+  permissions: UserPermissions;
+  allowedServerIds: string[] | null;
+}
+
 declare global {
   namespace Express {
     interface Request {
-      user?: AuthPayload;
+      user?: RequestUser;
     }
   }
 }
@@ -112,7 +117,15 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     res.status(401).json({error: 'Session expired or revoked'});
     return;
   }
-  req.user = {sub: dbUser.id, username: dbUser.username, role: dbUser.role, tv: dbUser.token_version};
+  const mapped = mapUser(dbUser);
+  req.user = {
+    sub: dbUser.id,
+    username: dbUser.username,
+    role: dbUser.role,
+    tv: dbUser.token_version,
+    permissions: mapped.permissions,
+    allowedServerIds: mapped.allowedServerIds,
+  };
   next();
 }
 
@@ -122,6 +135,26 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
     return;
   }
   next();
+}
+
+export function requirePermission(perm: PermissionKey) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!hasPermission(req.user, perm)) {
+      res.status(403).json({error: `Permission denied (${perm})`});
+      return;
+    }
+    next();
+  };
+}
+
+export function requireAnyPermission(perms: PermissionKey[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!perms.some((perm) => hasPermission(req.user, perm))) {
+      res.status(403).json({error: 'You do not have permission to perform this action'});
+      return;
+    }
+    next();
+  };
 }
 
 export function requireCsrfProtection(req: Request, res: Response, next: NextFunction): void {

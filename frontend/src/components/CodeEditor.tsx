@@ -98,7 +98,7 @@ export function CodeEditor({
       }
       return;
     }
-    if (e.key === 'Tab') {
+    if (e.key === 'Tab' && !readOnly) {
       e.preventDefault();
       const target = e.currentTarget;
       const start = target.selectionStart;

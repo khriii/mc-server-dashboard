@@ -8,6 +8,7 @@ import {z} from 'zod';
 import {config} from '../config.js';
 import {
   claimInitialAdmin,
+  countAdmins,
   createUser,
   deleteBackupRow,
   deleteServerRow,
@@ -22,8 +23,10 @@ import {
   listBackups,
   listServers,
   listUsers,
+  mapUser,
   needsInitialSetup,
   updateServer,
+  updateUserAccess,
   updateUserPassword,
   upsertBackupSettings,
 } from '../db.js';
@@ -31,7 +34,9 @@ import {
   clearSessionCookie,
   createRateLimiter,
   requireAdmin,
+  requireAnyPermission,
   requireAuth,
+  requirePermission,
   setSessionCookie,
   signSessionToken,
 } from '../middleware/auth.js';
@@ -45,7 +50,14 @@ import {checkPortAvailability, findNextFreePort} from '../services/ports.js';
 import {buildHostResources, type ContainerRuntime} from '../services/runtime.js';
 import {getSftpConnectionInfo, regenerateSftpPassword, syncSftpUsersFile} from '../services/sftp.js';
 import {getLoaderVersions, getMinecraftVersions} from '../services/versions.js';
-import type {ServerRecord, ServerSummary} from '../types.js';
+import {
+  canAccessServer,
+  hasPermission,
+  PERMISSION_KEYS,
+  type ServerRecord,
+  type ServerSummary,
+  type UserRecord,
+} from '../types.js';
 import {DEFAULT_SERVER_PROPERTIES, parseProperties, updateProperties} from '../utils/properties.js';
 import {
   detectJavaRuntime,
@@ -106,7 +118,28 @@ const passwordChangeRateLimiter = createRateLimiter({
   message: 'Too many password change attempts. Please try again later.',
 });
 
-function toServerSummary(server: ServerRecord, metrics: ServerSummary['metrics']): ServerSummary {
+const permissionsShape: Record<string, z.ZodOptional<z.ZodBoolean>> = {};
+for (const key of PERMISSION_KEYS) {
+  permissionsShape[key] = z.boolean().optional();
+}
+const permissionsSchema = z.object(permissionsShape);
+const allowedServerIdsSchema = z.array(z.string().trim().regex(/^[a-zA-Z0-9_-]{1,64}$/)).max(500).nullable();
+
+function toAuthUserPayload(user: UserRecord) {
+  return {
+    id: user.id,
+    username: user.username,
+    role: user.role,
+    permissions: user.permissions,
+    allowedServerIds: user.allowedServerIds,
+  };
+}
+
+function toServerSummary(
+  server: ServerRecord,
+  metrics: ServerSummary['metrics'],
+  isAdmin = true
+): ServerSummary {
   return {
     id: server.id,
     name: server.name,
@@ -123,7 +156,7 @@ function toServerSummary(server: ServerRecord, metrics: ServerSummary['metrics']
     containerName: server.containerName,
     restartPolicy: server.restartPolicy,
     modpackName: server.modpackName,
-    dataDir: server.dataDir,
+    dataDir: isAdmin ? server.dataDir : '/data',
     createdAt: server.createdAt,
     updatedAt: server.updatedAt,
     metrics,
@@ -141,10 +174,18 @@ function requireServer(req: Request, res: Response): ServerRecord | null {
     res.status(404).json({error: 'Server not found'});
     return null;
   }
+  if (!canAccessServer(req.user, server.id)) {
+    res.status(403).json({error: 'You do not have access to this server'});
+    return null;
+  }
   return server;
 }
 
-export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: string, status: string) => void): Router {
+export function createApiRouter(
+  runtime: ContainerRuntime,
+  emitStatus: (id: string, status: string) => void,
+  onUserAccessChanged?: (userId: string, deleted?: boolean) => void
+): Router {
   const router = Router();
 
   router.get('/health', (_req, res) => {
@@ -195,13 +236,14 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       return;
     }
 
+    const mappedUser = mapUser(dbUser);
     res.json({
       authenticated: true,
       needsSetup: false,
       demoMode: runtime.isDemo,
       dockerConnected: dockerStatus.connected,
       dockerError: dockerStatus.error,
-      user: {id: dbUser.id, username: dbUser.username, role: dbUser.role},
+      user: toAuthUserPayload(mappedUser),
     });
   });
 
@@ -222,7 +264,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
     const token = signSessionToken({sub: user.id, username: user.username, role: user.role, tv: 0});
     setSessionCookie(req, res, token);
-    res.status(201).json({user: {id: user.id, username: user.username, role: user.role}});
+    res.status(201).json({user: toAuthUserPayload(user)});
   });
 
   router.post('/auth/login', loginRateLimiter, (req, res) => {
@@ -252,7 +294,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       tv: dbUser.token_version,
     });
     setSessionCookie(req, res, token);
-    res.json({user: {id: dbUser.id, username: dbUser.username, role: dbUser.role}});
+    res.json({user: toAuthUserPayload(mapUser(dbUser))});
   });
 
   router.post('/auth/logout', (req, res) => {
@@ -301,18 +343,64 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       username: z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9_-]+$/),
       password: z.string().min(8).max(128),
       role: z.enum(['admin', 'user']).default('user'),
+      permissions: permissionsSchema.optional(),
+      allowedServerIds: allowedServerIdsSchema.optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({error: 'Invalid username or password (min 8 chars)'});
+      res.status(400).json({error: 'Invalid username, password (min 8 chars), or permission configuration'});
       return;
     }
     if (findUserByUsername(parsed.data.username)) {
       res.status(409).json({error: 'Username already exists'});
       return;
     }
-    const user = createUser(parsed.data.username, parsed.data.password, parsed.data.role);
+    const user = createUser(
+      parsed.data.username,
+      parsed.data.password,
+      parsed.data.role,
+      parsed.data.permissions,
+      parsed.data.allowedServerIds ?? null
+    );
     res.status(201).json({user});
+  });
+
+  router.patch('/users/:id', requireAdmin, (req, res) => {
+    const targetId = getParam(req.params.id);
+    const existing = findUserById(targetId);
+    if (!existing) {
+      res.status(404).json({error: 'User not found'});
+      return;
+    }
+    const schema = z.object({
+      role: z.enum(['admin', 'user']).optional(),
+      permissions: permissionsSchema.optional(),
+      allowedServerIds: allowedServerIdsSchema.optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Invalid user access configuration'});
+      return;
+    }
+    if (targetId === req.user!.sub && parsed.data.role && parsed.data.role !== 'admin') {
+      res.status(400).json({error: 'You cannot remove admin privileges from your own account'});
+      return;
+    }
+    if (existing.role === 'admin' && parsed.data.role === 'user' && countAdmins() <= 1) {
+      res.status(400).json({error: 'Cannot demote the last remaining administrator'});
+      return;
+    }
+    const updated = updateUserAccess(targetId, {
+      role: parsed.data.role,
+      permissions: parsed.data.permissions,
+      allowedServerIds: parsed.data.allowedServerIds,
+    });
+    if (!updated) {
+      res.status(404).json({error: 'User not found'});
+      return;
+    }
+    onUserAccessChanged?.(targetId, false);
+    res.json({user: updated});
   });
 
   router.delete('/users/:id', requireAdmin, (req, res) => {
@@ -321,16 +409,27 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       res.status(400).json({error: 'You cannot delete your own active account'});
       return;
     }
+    const existing = findUserById(targetId);
+    if (!existing) {
+      res.status(404).json({error: 'User not found'});
+      return;
+    }
+    if (existing.role === 'admin' && countAdmins() <= 1) {
+      res.status(400).json({error: 'Cannot delete the last remaining administrator'});
+      return;
+    }
     if (!deleteUser(targetId)) {
       res.status(404).json({error: 'User not found'});
       return;
     }
+    onUserAccessChanged?.(targetId, true);
     res.json({ok: true});
   });
 
   /* ---- HOST RESOURCES ---- */
-  router.get('/host/resources', async (_req, res) => {
-    const records = listServers();
+  router.get('/host/resources', async (req, res) => {
+    const isAdmin = req.user?.role === 'admin';
+    const records = listServers().filter((srv) => canAccessServer(req.user, srv.id));
     const withMetrics = await Promise.all(
       records.map(async (srv) => ({
         memoryMb: srv.memoryMb,
@@ -338,7 +437,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       }))
     );
     const host = await buildHostResources(runtime, withMetrics);
-    res.json(host);
+    res.json(isAdmin ? host : {...host, dataDir: '/data'});
   });
 
   /* ---- VERSIONS ---- */
@@ -360,7 +459,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- PORTS ---- */
-  router.get('/ports/next', async (req, res) => {
+  router.get('/ports/next', requireAnyPermission(['servers.create', 'servers.resources']), async (req, res) => {
     try {
       const excludeId = typeof req.query.excludeServerId === 'string' ? sanitizeId(req.query.excludeServerId) : undefined;
       const port = await findNextFreePort(runtime, excludeId);
@@ -370,7 +469,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.get('/ports/check', async (req, res) => {
+  router.get('/ports/check', requireAnyPermission(['servers.create', 'servers.resources']), async (req, res) => {
     const portNum = Number.parseInt(String(req.query.port || ''), 10);
     const excludeId = typeof req.query.excludeServerId === 'string' ? sanitizeId(req.query.excludeServerId) : undefined;
     const result = await checkPortAvailability(portNum, runtime, excludeId);
@@ -378,7 +477,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- MODPACK IMPORT ---- */
-  router.post('/servers/import-modpack', requireAdmin, upload.single('file'), async (req, res) => {
+  router.post('/servers/import-modpack', requirePermission('servers.create'), upload.single('file'), async (req, res) => {
     if (!req.file) {
       res.status(400).json({error: 'Please upload a .zip modpack archive'});
       return;
@@ -410,12 +509,13 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- SERVERS CRUD ---- */
-  router.get('/servers', async (_req, res) => {
-    const records = listServers();
+  router.get('/servers', async (req, res) => {
+    const isAdmin = req.user?.role === 'admin';
+    const records = listServers().filter((srv) => canAccessServer(req.user, srv.id));
     const servers = await Promise.all(
       records.map(async (srv) => {
         const metrics = await runtime.getServerMetrics(srv);
-        return toServerSummary(srv, metrics);
+        return toServerSummary(srv, metrics, isAdmin);
       })
     );
     res.json({servers, demoMode: runtime.isDemo});
@@ -425,10 +525,10 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     const server = requireServer(req, res);
     if (!server) return;
     const metrics = await runtime.getServerMetrics(server);
-    res.json({server: toServerSummary(server, metrics)});
+    res.json({server: toServerSummary(server, metrics, req.user?.role === 'admin')});
   });
 
-  router.post('/servers', requireAdmin, async (req, res) => {
+  router.post('/servers', requirePermission('servers.create'), async (req, res) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(48),
       type: z.enum(['PAPER', 'VANILLA', 'FABRIC', 'FORGE', 'NEOFORGE']),
@@ -549,13 +649,13 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
 
       const metrics = await runtime.getServerMetrics(newServer);
       emitStatus(newServer.id, metrics.status);
-      res.status(201).json({server: toServerSummary(newServer, metrics)});
+      res.status(201).json({server: toServerSummary(newServer, metrics, req.user?.role === 'admin')});
     } catch (err) {
       res.status(500).json({error: `Failed to create server container: ${(err as Error).message}`});
     }
   });
 
-  router.patch('/servers/:id', async (req, res) => {
+  router.patch('/servers/:id', requirePermission('servers.edit'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const schema = z.object({
@@ -588,10 +688,10 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
 
     const metrics = await runtime.getServerMetrics(updated);
-    res.json({server: toServerSummary(updated, metrics)});
+    res.json({server: toServerSummary(updated, metrics, req.user?.role === 'admin')});
   });
 
-  router.patch('/servers/:id/resources', requireAdmin, async (req, res) => {
+  router.patch('/servers/:id/resources', requirePermission('servers.resources'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const schema = z.object({
@@ -646,7 +746,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
       const saved = updateServer(updated.id, {containerId: newContainerId}) || updated;
       const metrics = await runtime.getServerMetrics(saved);
       res.json({
-        server: toServerSummary(saved, metrics),
+        server: toServerSummary(saved, metrics, req.user?.role === 'admin'),
         warning: getAllocatedMemoryMb() > hostSpecs.memoryTotalMb ? 'Total allocated RAM exceeds host RAM.' : null,
       });
     } catch (err) {
@@ -654,7 +754,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.delete('/servers/:id', requireAdmin, async (req, res) => {
+  router.delete('/servers/:id', requirePermission('servers.delete'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const removeData = req.query.removeData === 'true';
@@ -679,55 +779,55 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- SERVER LIFECYCLE ---- */
-  router.post('/servers/:id/start', async (req, res) => {
+  router.post('/servers/:id/start', requirePermission('servers.power'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
       await runtime.startServer(server);
       const metrics = await runtime.getServerMetrics(server);
-      res.json({server: toServerSummary(server, metrics)});
+      res.json({server: toServerSummary(server, metrics, req.user?.role === 'admin')});
     } catch (err) {
       res.status(500).json({error: (err as Error).message});
     }
   });
 
-  router.post('/servers/:id/stop', async (req, res) => {
+  router.post('/servers/:id/stop', requirePermission('servers.power'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
       await runtime.stopServer(server);
       const metrics = await runtime.getServerMetrics(server);
-      res.json({server: toServerSummary(server, metrics)});
+      res.json({server: toServerSummary(server, metrics, req.user?.role === 'admin')});
     } catch (err) {
       res.status(500).json({error: (err as Error).message});
     }
   });
 
-  router.post('/servers/:id/kill', async (req, res) => {
+  router.post('/servers/:id/kill', requirePermission('servers.power'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
       await runtime.killServer(server);
       const metrics = await runtime.getServerMetrics(server);
-      res.json({server: toServerSummary(server, metrics)});
+      res.json({server: toServerSummary(server, metrics, req.user?.role === 'admin')});
     } catch (err) {
       res.status(500).json({error: (err as Error).message});
     }
   });
 
-  router.post('/servers/:id/restart', async (req, res) => {
+  router.post('/servers/:id/restart', requirePermission('servers.power'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
       await runtime.restartServer(server);
       const metrics = await runtime.getServerMetrics(server);
-      res.json({server: toServerSummary(server, metrics)});
+      res.json({server: toServerSummary(server, metrics, req.user?.role === 'admin')});
     } catch (err) {
       res.status(500).json({error: (err as Error).message});
     }
   });
 
-  router.post('/servers/:id/command', async (req, res) => {
+  router.post('/servers/:id/command', requirePermission('console.command'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -739,7 +839,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.get('/servers/:id/logs', async (req, res) => {
+  router.get('/servers/:id/logs', requirePermission('console.view'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const tail = Math.min(500, Math.max(20, Number.parseInt(String(req.query.tail || '150'), 10) || 150));
@@ -748,7 +848,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- SERVER CONFIG (server.properties) ---- */
-  router.get('/servers/:id/config', async (req, res) => {
+  router.get('/servers/:id/config', requirePermission('config.view'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     await runtime.ensureServerFiles(server);
@@ -762,9 +862,13 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     res.json({raw: redactedRaw, properties: sanitizedProps});
   });
 
-  router.put('/servers/:id/config', async (req, res) => {
+  router.put('/servers/:id/config', requirePermission('config.edit'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
+    if (req.body?.restart === true && !hasPermission(req.user, 'servers.power')) {
+      res.status(403).json({error: 'Permission denied (servers.power)'});
+      return;
+    }
     await runtime.ensureServerFiles(server);
     const propsPath = resolveSafePath(server.dataDir, 'server.properties');
     const currentRaw = fs.existsSync(propsPath)
@@ -820,7 +924,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- FILE MANAGER ---- */
-  router.get('/servers/:id/files', async (req, res) => {
+  router.get('/servers/:id/files', requirePermission('files.view'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -833,7 +937,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.get('/servers/:id/files/content', (req, res) => {
+  router.get('/servers/:id/files/content', requirePermission('files.view'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -855,7 +959,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.put('/servers/:id/files/content', (req, res) => {
+  router.put('/servers/:id/files/content', requirePermission('files.write'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -888,7 +992,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.get('/servers/:id/files/download', (req, res) => {
+  router.get('/servers/:id/files/download', requirePermission('files.view'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -934,7 +1038,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   }
 
-  router.post('/servers/:id/files/upload', upload.array('files', 200), async (req, res) => {
+  router.post('/servers/:id/files/upload', requirePermission('files.write'), upload.array('files', 200), async (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
     const cleanupUploaded = async () => {
       await Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => {})));
@@ -1011,7 +1115,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.post('/servers/:id/files/mkdir', (req, res) => {
+  router.post('/servers/:id/files/mkdir', requirePermission('files.write'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1026,7 +1130,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.post('/servers/:id/files/rename', (req, res) => {
+  router.post('/servers/:id/files/rename', requirePermission('files.write'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1045,7 +1149,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.post('/servers/:id/files/extract', async (req, res) => {
+  router.post('/servers/:id/files/extract', requirePermission('files.write'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1063,7 +1167,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.delete('/servers/:id/files', (req, res) => {
+  router.delete('/servers/:id/files', requirePermission('files.delete'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1089,7 +1193,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- SFTP CREDENTIALS ---- */
-  router.get('/servers/:id/sftp', async (req, res) => {
+  router.get('/servers/:id/sftp', requirePermission('sftp.view'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1100,7 +1204,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.post('/servers/:id/sftp', async (req, res) => {
+  router.post('/servers/:id/sftp', requirePermission('sftp.manage'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1112,7 +1216,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
   });
 
   /* ---- BACKUPS ---- */
-  router.get('/servers/:id/backups', (req, res) => {
+  router.get('/servers/:id/backups', requirePermission('backups.view'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const rows = listBackups(server.id);
@@ -1120,13 +1224,13 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     res.json({backups: rows, settings});
   });
 
-  router.get('/servers/:id/backups/settings', (req, res) => {
+  router.get('/servers/:id/backups/settings', requirePermission('backups.view'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     res.json({settings: getBackupSettings(server.id)});
   });
 
-  router.put('/servers/:id/backups/settings', (req, res) => {
+  router.put('/servers/:id/backups/settings', requirePermission('backups.create'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const schema = z.object({
@@ -1147,7 +1251,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     res.json({settings, pruned, backups});
   });
 
-  router.post('/servers/:id/backups', async (req, res) => {
+  router.post('/servers/:id/backups', requirePermission('backups.create'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     try {
@@ -1160,7 +1264,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     }
   });
 
-  router.post('/servers/:id/backups/:backupId/restore', async (req, res) => {
+  router.post('/servers/:id/backups/:backupId/restore', requirePermission('backups.restore'), async (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const backup = getBackupById(getParam(req.params.backupId));
@@ -1171,13 +1275,13 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     try {
       const result = await restoreServerBackup(server, backup, runtime);
       const metrics = await runtime.getServerMetrics(server);
-      res.json({ok: true, restarted: result.restarted, server: toServerSummary(server, metrics)});
+      res.json({ok: true, restarted: result.restarted, server: toServerSummary(server, metrics, req.user?.role === 'admin')});
     } catch (err) {
       res.status(500).json({error: `Restore failed: ${(err as Error).message}`});
     }
   });
 
-  router.get('/servers/:id/backups/:backupId/download', (req, res) => {
+  router.get('/servers/:id/backups/:backupId/download', requirePermission('backups.view'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const backup = getBackupById(getParam(req.params.backupId));
@@ -1195,7 +1299,7 @@ export function createApiRouter(runtime: ContainerRuntime, emitStatus: (id: stri
     res.download(fullPath, sanitizeFilename(backup.filename));
   });
 
-  router.delete('/servers/:id/backups/:backupId', (req, res) => {
+  router.delete('/servers/:id/backups/:backupId', requirePermission('backups.delete'), (req, res) => {
     const server = requireServer(req, res);
     if (!server) return;
     const backup = getBackupById(getParam(req.params.backupId));

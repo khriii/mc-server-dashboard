@@ -3,10 +3,34 @@ export type ServerStatus = 'online' | 'starting' | 'stopping' | 'offline' | 'err
 export type UserRole = 'admin' | 'user';
 export type NavPage = 'dashboard' | 'console' | 'files' | 'config' | 'backups' | 'settings';
 
+export type PermissionKey =
+  | 'servers.create'
+  | 'servers.delete'
+  | 'servers.power'
+  | 'servers.edit'
+  | 'servers.resources'
+  | 'console.view'
+  | 'console.command'
+  | 'files.view'
+  | 'files.write'
+  | 'files.delete'
+  | 'sftp.view'
+  | 'sftp.manage'
+  | 'config.view'
+  | 'config.edit'
+  | 'backups.view'
+  | 'backups.create'
+  | 'backups.restore'
+  | 'backups.delete';
+
+export type UserPermissions = Record<PermissionKey, boolean>;
+
 export interface AuthUser {
   id: string;
   username: string;
   role: UserRole;
+  permissions: UserPermissions;
+  allowedServerIds: string[] | null;
 }
 
 export interface UserRecord extends AuthUser {

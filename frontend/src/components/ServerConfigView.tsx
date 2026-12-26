@@ -9,6 +9,10 @@ import {useToast} from './ToastProvider';
 interface ServerConfigViewProps {
   server: ServerSummary | null;
   host: HostResources | null;
+  canViewConfig?: boolean;
+  canEditConfig?: boolean;
+  canEditResources?: boolean;
+  canPower?: boolean;
   onServerUpdated: (updated: ServerSummary) => void;
 }
 
@@ -33,7 +37,15 @@ const TOGGLE_FIELDS = [
   {key: 'enable-command-block', label: 'Command Blocks'},
 ] as const;
 
-export function ServerConfigView({server, host, onServerUpdated}: ServerConfigViewProps) {
+export function ServerConfigView({
+  server,
+  host,
+  canViewConfig = true,
+  canEditConfig = true,
+  canEditResources = true,
+  canPower = true,
+  onServerUpdated,
+}: ServerConfigViewProps) {
   const {notify} = useToast();
   const [mode, setMode] = useState<'form' | 'raw'>('form');
   const [raw, setRaw] = useState('');
@@ -64,6 +76,11 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
     setPortCheck(null);
     setDirty(false);
 
+    if (!canViewConfig) {
+      setLoading(false);
+      return;
+    }
+
     let cancelled = false;
     setLoading(true);
     apiRequest<{raw: string; properties: Record<string, string>}>(`/api/servers/${server.id}/config`)
@@ -81,7 +98,7 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
     return () => {
       cancelled = true;
     };
-  }, [server?.id, notify]);
+  }, [server?.id, canViewConfig, notify]);
 
   if (!server) {
     return (
@@ -183,53 +200,64 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
           <p className="mt-0.5 text-xs text-slate-400">Edit server.properties and container hardware limits</p>
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg border border-[#2c313c] bg-[#1e2129] p-1">
-          <button
-            type="button"
-            onClick={() => setMode('form')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              mode === 'form' ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <SlidersHorizontal size={13} /> Form Editor
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('raw')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              mode === 'raw' ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Code2 size={13} /> Raw Editor
-          </button>
-        </div>
+        {canViewConfig && (
+          <div className="flex items-center gap-1 rounded-lg border border-[#2c313c] bg-[#1e2129] p-1">
+            <button
+              type="button"
+              onClick={() => setMode('form')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mode === 'form' ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <SlidersHorizontal size={13} /> Form Editor
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('raw')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mode === 'raw' ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Code2 size={13} /> Raw Editor
+            </button>
+          </div>
+        )}
       </div>
 
       {/* server.properties editor card */}
+      {canViewConfig && (
       <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-6">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-mono text-sm font-semibold text-white">server.properties</h2>
-            <p className="text-xs text-slate-400">Changes take effect after restarting the Minecraft server.</p>
+            <p className="text-xs text-slate-400">
+              {canEditConfig
+                ? 'Changes take effect after restarting the Minecraft server.'
+                : 'Read-only view. You do not have permission to modify server.properties.'}
+            </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={saving || loading}
-              onClick={() => void saveConfig(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#181b22] px-4 py-2 text-xs font-medium text-slate-100 transition-colors hover:bg-[#232732] disabled:opacity-50"
-            >
-              <Save size={14} /> {saving ? 'Saving...' : 'Save Changes'}
-            </button>
-            <button
-              type="button"
-              disabled={saving || loading}
-              onClick={() => void saveConfig(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#16a34a] disabled:opacity-50"
-            >
-              <RotateCw size={14} /> Save & Restart
-            </button>
-          </div>
+          {canEditConfig && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={saving || loading}
+                onClick={() => void saveConfig(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#181b22] px-4 py-2 text-xs font-medium text-slate-100 transition-colors hover:bg-[#232732] disabled:opacity-50"
+              >
+                <Save size={14} /> {saving ? 'Saving...' : 'Save Changes'}
+              </button>
+              {canPower && (
+                <button
+                  type="button"
+                  disabled={saving || loading}
+                  onClick={() => void saveConfig(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#22c55e] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#16a34a] disabled:opacity-50"
+                >
+                  <RotateCw size={14} /> Save & Restart
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {dirty && (
@@ -252,12 +280,13 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
                   {field.type === 'select' ? (
                     <select
                       id={`prop-${field.key}`}
+                      disabled={!canEditConfig}
                       value={props[field.key] ?? field.options[0]}
                       onChange={(e) => {
                         setProps((prev) => ({...prev, [field.key]: e.target.value}));
                         setDirty(true);
                       }}
-                      className="w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none"
+                      className="w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
                     >
                       {field.options.map((opt) => (
                         <option key={opt} value={opt}>
@@ -269,12 +298,13 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
                     <input
                       id={`prop-${field.key}`}
                       type={field.type}
+                      disabled={!canEditConfig}
                       value={props[field.key] ?? ''}
                       onChange={(e) => {
                         setProps((prev) => ({...prev, [field.key]: e.target.value}));
                         setDirty(true);
                       }}
-                      className="w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none"
+                      className="w-full rounded-xl border border-[#2c313c] bg-[#14171e] px-3 py-2 text-sm text-white focus:border-[#3b82f6] focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
                     />
                   )}
                 </div>
@@ -288,11 +318,12 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
                   <button
                     key={field.key}
                     type="button"
+                    disabled={!canEditConfig}
                     onClick={() => {
                       setProps((prev) => ({...prev, [field.key]: enabled ? 'false' : 'true'}));
                       setDirty(true);
                     }}
-                    className="flex items-center justify-between rounded-xl border border-[#2c313c] bg-[#14171e] px-4 py-3 text-left transition-colors hover:border-[#39404f]"
+                    className="flex items-center justify-between rounded-xl border border-[#2c313c] bg-[#14171e] px-4 py-3 text-left transition-colors hover:border-[#39404f] disabled:cursor-not-allowed disabled:opacity-65"
                   >
                     <span className="text-sm font-medium text-slate-200">{field.label}</span>
                     <span
@@ -316,15 +347,19 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
             value={raw}
             language="properties"
             minHeight="420px"
+            readOnly={!canEditConfig}
             onChange={(next) => {
+              if (!canEditConfig) return;
               setRaw(next);
               setDirty(true);
             }}
           />
         )}
       </div>
+      )}
 
       {/* Container Resources card */}
+      {canEditResources && (
       <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-6">
         <div className="mb-5">
           <h2 className="text-sm font-semibold text-white">Container Resources & Port</h2>
@@ -497,6 +532,7 @@ export function ServerConfigView({server, host, onServerUpdated}: ServerConfigVi
           </button>
         </div>
       </div>
+      )}
     </div>
   );
 }

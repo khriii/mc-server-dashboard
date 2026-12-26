@@ -8,6 +8,9 @@ import {useToast} from './ToastProvider';
 
 interface BackupsViewProps {
   server: ServerSummary | null;
+  canCreate?: boolean;
+  canRestore?: boolean;
+  canDelete?: boolean;
 }
 
 const FREQUENCY_PRESETS = [
@@ -24,7 +27,7 @@ function formatFrequency(hours: number): string {
   return `every ${hours}h`;
 }
 
-export function BackupsView({server}: BackupsViewProps) {
+export function BackupsView({server, canCreate = true, canRestore = true, canDelete = true}: BackupsViewProps) {
   const {notify} = useToast();
   const serverId = server?.id ?? null;
 
@@ -233,23 +236,27 @@ export function BackupsView({server}: BackupsViewProps) {
           >
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
           </button>
-          <button
-            type="button"
-            onClick={openConfigureModal}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#1e2129] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732] hover:text-white"
-          >
-            <Settings2 size={14} />
-            Configure Backups
-          </button>
-          <button
-            type="button"
-            disabled={creating}
-            onClick={() => void handleCreate()}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#22c55e] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#16a34a] disabled:opacity-50"
-          >
-            <Plus size={15} />
-            {creating ? 'Creating Archive...' : 'Create Backup (.zip)'}
-          </button>
+          {canCreate && (
+            <>
+              <button
+                type="button"
+                onClick={openConfigureModal}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#1e2129] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732] hover:text-white"
+              >
+                <Settings2 size={14} />
+                Configure Backups
+              </button>
+              <button
+                type="button"
+                disabled={creating}
+                onClick={() => void handleCreate()}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#22c55e] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#16a34a] disabled:opacity-50"
+              >
+                <Plus size={15} />
+                {creating ? 'Creating Archive...' : 'Create Backup (.zip)'}
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -297,27 +304,31 @@ export function BackupsView({server}: BackupsViewProps) {
                     </td>
                     <td className="px-6 py-4">
                       <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => startRestoreFlow(b)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#eab308]/35 bg-[#eab308]/10 px-3 py-1.5 text-xs font-medium text-[#facc15] transition-colors hover:bg-[#eab308]/20"
-                        >
-                          <RotateCcw size={13} /> Restore
-                        </button>
+                        {canRestore && (
+                          <button
+                            type="button"
+                            onClick={() => startRestoreFlow(b)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#eab308]/35 bg-[#eab308]/10 px-3 py-1.5 text-xs font-medium text-[#facc15] transition-colors hover:bg-[#eab308]/20"
+                          >
+                            <RotateCcw size={13} /> Restore
+                          </button>
+                        )}
                         <a
                           href={`/api/servers/${server.id}/backups/${b.id}/download`}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#181b22] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-[#232732]"
                         >
                           <Download size={13} /> Download
                         </a>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(b)}
-                          aria-label={`Delete ${b.filename}`}
-                          className="rounded-lg border border-[#ef4444]/30 bg-[#ef4444]/10 p-1.5 text-[#f87171] transition-colors hover:bg-[#ef4444]/20"
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(b)}
+                            aria-label={`Delete ${b.filename}`}
+                            className="rounded-lg border border-[#ef4444]/30 bg-[#ef4444]/10 p-1.5 text-[#f87171] transition-colors hover:bg-[#ef4444]/20"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

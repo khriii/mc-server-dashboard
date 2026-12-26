@@ -26,6 +26,11 @@ interface DashboardViewProps {
   selectedServer: ServerSummary | null;
   host: HostResources | null;
   loading: boolean;
+  isAdmin?: boolean;
+  canCreate?: boolean;
+  canDelete?: boolean;
+  canPower?: boolean;
+  canOpenConsole?: boolean;
   onSelectServer: (id: string) => void;
   onNavigate: (page: NavPage) => void;
   onOpenCreate: () => void;
@@ -62,6 +67,11 @@ export function DashboardView({
   selectedServer,
   host,
   loading,
+  isAdmin = true,
+  canCreate = true,
+  canDelete = true,
+  canPower = true,
+  canOpenConsole = true,
   onSelectServer,
   onNavigate,
   onOpenCreate,
@@ -172,18 +182,22 @@ export function DashboardView({
           <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-[#2c313c] bg-[#181b22] text-slate-400">
             <Server size={26} strokeWidth={1.6} />
           </div>
-          <h2 className="text-lg font-semibold text-white">No servers yet</h2>
+          <h2 className="text-lg font-semibold text-white">No accessible servers</h2>
           <p className="mt-2 max-w-md text-sm text-slate-400">
-            Create your first Minecraft server container to manage console logs, files, server.properties, and zip backups.
+            {canCreate
+              ? 'Create your first Minecraft server container to manage console logs, files, server.properties, and zip backups.'
+              : 'No servers are currently assigned to your account. Ask an administrator to grant access.'}
           </p>
-          <button
-            type="button"
-            onClick={onOpenCreate}
-            className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#22c55e] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#16a34a]"
-          >
-            <Plus size={16} />
-            Create Your First Server
-          </button>
+          {canCreate && (
+            <button
+              type="button"
+              onClick={onOpenCreate}
+              className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#22c55e] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#16a34a]"
+            >
+              <Plus size={16} />
+              Create Your First Server
+            </button>
+          )}
         </div>
       ) : (
         <>
@@ -220,24 +234,30 @@ export function DashboardView({
                   <div className="min-w-0">
                     <div className="text-xs text-slate-400">Bind-Mount Root</div>
                     <div className="mt-0.5 truncate font-mono text-[14px] font-medium text-white">
-                      {selectedServer ? `${host?.dataDir || '/srv/minecraft/servers'}/${selectedServer.id}` : host?.dataDir || '—'}
+                      {!isAdmin
+                        ? '/data'
+                        : selectedServer
+                          ? `${host?.dataDir || '/srv/minecraft/servers'}/${selectedServer.id}`
+                          : host?.dataDir || '—'}
                     </div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleCopy(
-                      selectedServer ? `${host?.dataDir || '/srv/minecraft/servers'}/${selectedServer.id}` : host?.dataDir || '',
-                      'Data directory'
-                    )
-                  }
-                  title="Copy path"
-                  aria-label="Copy data path"
-                  className="rounded-lg p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
-                >
-                  <Copy size={17} strokeWidth={1.6} />
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopy(
+                        selectedServer ? `${host?.dataDir || '/srv/minecraft/servers'}/${selectedServer.id}` : host?.dataDir || '',
+                        'Data directory'
+                      )
+                    }
+                    title="Copy path"
+                    aria-label="Copy data path"
+                    className="rounded-lg p-2 text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
+                  >
+                    <Copy size={17} strokeWidth={1.6} />
+                  </button>
+                )}
               </div>
 
               <div className="flex items-center justify-between gap-4 px-6 py-5">
@@ -311,7 +331,7 @@ export function DashboardView({
                       key={srv.id}
                       onClick={() => {
                         onSelectServer(srv.id);
-                        onNavigate('console');
+                        if (canOpenConsole) onNavigate('console');
                       }}
                       className={`flex cursor-pointer flex-col gap-4 px-6 py-5 transition-colors hover:bg-[#232732]/65 lg:flex-row lg:items-center lg:gap-6 ${
                         idx < filteredServers.length - 1 ? 'border-b border-[#2c313c]' : ''
@@ -333,6 +353,7 @@ export function DashboardView({
                         <button
                           type="button"
                           onClick={() => {
+                            if (!canPower) return;
                             setOpenMoreId(null);
                             setOpenMenuId(menuOpen ? null : srv.id);
                           }}
@@ -342,7 +363,7 @@ export function DashboardView({
                               : isStarting || isStopping
                                 ? 'border-[#eab308]/60 bg-[#eab308]/5 text-[#facc15] hover:bg-[#eab308]/15'
                                 : 'border-[#39404f] bg-[#181b22] text-slate-300 hover:bg-[#232732]'
-                          }`}
+                          } ${!canPower ? 'cursor-default' : ''}`}
                         >
                           <span className="tabular-nums">
                             {isOnline
@@ -355,10 +376,10 @@ export function DashboardView({
                                   ? 'Stopping'
                                   : 'Offline'}
                           </span>
-                          <ChevronDown size={14} />
+                          {canPower && <ChevronDown size={14} />}
                         </button>
 
-                        {menuOpen && (
+                        {canPower && menuOpen && (
                           <div className="absolute top-full left-0 z-30 mt-1.5 w-44 rounded-xl border border-[#2c313c] bg-[#181b22] p-1.5 shadow-2xl">
                             <button
                               type="button"
@@ -416,58 +437,64 @@ export function DashboardView({
                       </div>
 
                       {/* Quick Start / Stop button */}
-                      <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                        {isOnline || isStarting || isStopping ? (
-                          <button
-                            type="button"
-                            disabled={isStopping}
-                            onClick={() => void onLifecycle(srv.id, 'stop')}
-                            title={isStopping ? 'Stopping server...' : 'Stop server'}
-                            aria-label={isStopping ? `Stopping ${srv.name}` : `Stop ${srv.name}`}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#ef4444]/35 bg-[#ef4444]/10 text-[#ef4444] transition-colors hover:bg-[#ef4444]/20 disabled:opacity-40"
-                          >
-                            <Square size={13} />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => void onLifecycle(srv.id, 'start')}
-                            title="Start server"
-                            aria-label={`Start ${srv.name}`}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#22c55e]/35 bg-[#22c55e]/10 text-[#22c55e] transition-colors hover:bg-[#22c55e]/20"
-                          >
-                            <Play size={13} />
-                          </button>
-                        )}
-                        <div className="relative">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenuId(null);
-                              setOpenMoreId(moreOpen ? null : srv.id);
-                            }}
-                            title="More actions"
-                            aria-label={`More actions for ${srv.name}`}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2c313c] bg-[#181b22] text-slate-300 transition-colors hover:bg-[#232732] hover:text-white"
-                          >
-                            <MoreHorizontal size={15} />
-                          </button>
-                          {moreOpen && (
-                            <div className="absolute top-full right-0 z-30 mt-1.5 w-44 rounded-xl border border-[#2c313c] bg-[#181b22] p-1.5 shadow-2xl">
+                      {(canPower || canDelete) && (
+                        <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                          {canPower && (
+                            isOnline || isStarting || isStopping ? (
+                              <button
+                                type="button"
+                                disabled={isStopping}
+                                onClick={() => void onLifecycle(srv.id, 'stop')}
+                                title={isStopping ? 'Stopping server...' : 'Stop server'}
+                                aria-label={isStopping ? `Stopping ${srv.name}` : `Stop ${srv.name}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#ef4444]/35 bg-[#ef4444]/10 text-[#ef4444] transition-colors hover:bg-[#ef4444]/20 disabled:opacity-40"
+                              >
+                                <Square size={13} />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void onLifecycle(srv.id, 'start')}
+                                title="Start server"
+                                aria-label={`Start ${srv.name}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#22c55e]/35 bg-[#22c55e]/10 text-[#22c55e] transition-colors hover:bg-[#22c55e]/20"
+                              >
+                                <Play size={13} />
+                              </button>
+                            )
+                          )}
+                          {canDelete && (
+                            <div className="relative">
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setOpenMoreId(null);
-                                  onDeleteRequest(srv);
+                                  setOpenMenuId(null);
+                                  setOpenMoreId(moreOpen ? null : srv.id);
                                 }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#ef4444] hover:bg-white/5"
+                                title="More actions"
+                                aria-label={`More actions for ${srv.name}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2c313c] bg-[#181b22] text-slate-300 transition-colors hover:bg-[#232732] hover:text-white"
                               >
-                                <Trash2 size={13} /> Delete Server
+                                <MoreHorizontal size={15} />
                               </button>
+                              {moreOpen && (
+                                <div className="absolute top-full right-0 z-30 mt-1.5 w-44 rounded-xl border border-[#2c313c] bg-[#181b22] p-1.5 shadow-2xl">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMoreId(null);
+                                      onDeleteRequest(srv);
+                                    }}
+                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-[#ef4444] hover:bg-white/5"
+                                  >
+                                    <Trash2 size={13} /> Delete Server
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
-                      </div>
+                      )}
                     </div>
                   );
                 })

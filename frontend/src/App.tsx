@@ -30,6 +30,7 @@ import {SettingsView} from './components/SettingsView';
 import {useToast} from './components/ToastProvider';
 import {getMessages} from './i18n';
 import {apiRequest, ApiError} from './lib/api';
+import {hasPermission} from './lib/permissions';
 import type {AuthUser, HostResources, NavPage, ServerMetrics, ServerStatus, ServerSummary} from './types';
 
 const NAV_SECTIONS: Array<{
@@ -196,11 +197,59 @@ export function App() {
       );
     });
 
+    sock.on('auth:refresh', () => {
+      void checkSession();
+      void fetchAll();
+    });
+
     return () => {
       sock.disconnect();
       setSocket(null);
     };
-  }, [user]);
+  }, [user, checkSession, fetchAll]);
+
+  const canCreateServer = hasPermission(user, 'servers.create');
+  const canDeleteServer = hasPermission(user, 'servers.delete');
+  const canPowerServer = hasPermission(user, 'servers.power');
+  const canViewConsole = hasPermission(user, 'console.view');
+  const canCommandConsole = hasPermission(user, 'console.command');
+  const canViewFiles = hasPermission(user, 'files.view');
+  const canWriteFiles = hasPermission(user, 'files.write');
+  const canDeleteFiles = hasPermission(user, 'files.delete');
+  const canViewSftp = hasPermission(user, 'sftp.view');
+  const canManageSftp = hasPermission(user, 'sftp.manage');
+  const canViewConfig = hasPermission(user, 'config.view');
+  const canEditConfig = hasPermission(user, 'config.edit');
+  const canEditResources = hasPermission(user, 'servers.resources');
+  const canViewBackups = hasPermission(user, 'backups.view');
+  const canCreateBackups = hasPermission(user, 'backups.create');
+  const canRestoreBackups = hasPermission(user, 'backups.restore');
+  const canDeleteBackups = hasPermission(user, 'backups.delete');
+
+  const isNavAllowed = useCallback(
+    (page: NavPage): boolean => {
+      switch (page) {
+        case 'dashboard':
+        case 'settings':
+          return true;
+        case 'console':
+          return hasPermission(user, 'console.view');
+        case 'files':
+          return hasPermission(user, 'files.view') || hasPermission(user, 'sftp.view');
+        case 'config':
+          return hasPermission(user, 'config.view') || hasPermission(user, 'servers.resources');
+        case 'backups':
+          return hasPermission(user, 'backups.view');
+      }
+    },
+    [user]
+  );
+
+  useEffect(() => {
+    if (user && !isNavAllowed(activePage)) {
+      setActivePage('dashboard');
+    }
+  }, [user, activePage, isNavAllowed]);
 
   const selectedServer = servers.find((s) => s.id === selectedServerId) ?? servers[0] ?? null;
 
@@ -298,10 +347,20 @@ export function App() {
     );
   }
 
+  const visibleSections = NAV_SECTIONS.map((section) => ({
+    ...section,
+    title: section.title === 'ADMIN' && user.role !== 'admin' ? 'ACCOUNT' : section.title,
+    items: section.items
+      .filter((item) => isNavAllowed(item.id))
+      .map((item) =>
+        item.id === 'settings' && user.role !== 'admin' ? {...item, label: 'Account Settings'} : item
+      ),
+  })).filter((section) => section.items.length > 0);
+
   const sidebarContent = (
     <nav className="flex h-full flex-col justify-between py-6 pr-3 pl-5" aria-label="Main navigation">
       <div className="space-y-7">
-        {NAV_SECTIONS.map((section) => (
+        {visibleSections.map((section) => (
           <div key={section.title}>
             <div className="mb-2.5 pl-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               {section.title}
@@ -471,7 +530,7 @@ export function App() {
           </div>
 
           {/* Fast Start Button */}
-          {selectedServer && (
+          {selectedServer && canPowerServer && (
             <button
               type="button"
               disabled={
@@ -507,7 +566,7 @@ export function App() {
         </div>
 
         {/* Right Primary CTA */}
-        {user.role === 'admin' && (
+        {canCreateServer && (
           <button
             type="button"
             onClick={() => setWizardOpen(true)}
@@ -563,6 +622,11 @@ export function App() {
                 selectedServer={selectedServer}
                 host={host}
                 loading={loadingData}
+                isAdmin={user.role === 'admin'}
+                canCreate={canCreateServer}
+                canDelete={canDeleteServer}
+                canPower={canPowerServer}
+                canOpenConsole={canViewConsole}
                 onSelectServer={(id) => setSelectedServerId(id)}
                 onNavigate={setActivePage}
                 onOpenCreate={() => setWizardOpen(true)}
@@ -575,16 +639,35 @@ export function App() {
               />
             )}
 
-            {activePage === 'console' && (
-              <ConsoleView server={selectedServer} socket={socket} onLifecycle={executeLifecycle} />
+            {activePage === 'console' && canViewConsole && (
+              <ConsoleView
+                server={selectedServer}
+                socket={socket}
+                canCommand={canCommandConsole}
+                canPower={canPowerServer}
+                onLifecycle={executeLifecycle}
+              />
             )}
 
-            {activePage === 'files' && <FileManagerView server={selectedServer} />}
+            {activePage === 'files' && (canViewFiles || canViewSftp) && (
+              <FileManagerView
+                server={selectedServer}
+                canViewFiles={canViewFiles}
+                canWriteFiles={canWriteFiles}
+                canDeleteFiles={canDeleteFiles}
+                canViewSftp={canViewSftp}
+                canManageSftp={canManageSftp}
+              />
+            )}
 
-            {activePage === 'config' && (
+            {activePage === 'config' && (canViewConfig || canEditResources) && (
               <ServerConfigView
                 server={selectedServer}
                 host={host}
+                canViewConfig={canViewConfig}
+                canEditConfig={canEditConfig}
+                canEditResources={canEditResources}
+                canPower={canPowerServer}
                 onServerUpdated={(updated) => {
                   setServers((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
                   void fetchAll();
@@ -592,9 +675,18 @@ export function App() {
               />
             )}
 
-            {activePage === 'backups' && <BackupsView server={selectedServer} />}
+            {activePage === 'backups' && canViewBackups && (
+              <BackupsView
+                server={selectedServer}
+                canCreate={canCreateBackups}
+                canRestore={canRestoreBackups}
+                canDelete={canDeleteBackups}
+              />
+            )}
 
-            {activePage === 'settings' && <SettingsView currentUser={user} host={host} />}
+            {activePage === 'settings' && (
+              <SettingsView currentUser={user} host={host} servers={servers} />
+            )}
           </div>
         </main>
       </div>

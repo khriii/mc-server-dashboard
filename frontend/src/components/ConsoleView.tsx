@@ -9,6 +9,8 @@ import {useToast} from './ToastProvider';
 interface ConsoleViewProps {
   server: ServerSummary | null;
   socket: Socket | null;
+  canCommand?: boolean;
+  canPower?: boolean;
   onLifecycle: (serverId: string, action: 'start' | 'stop' | 'restart' | 'kill') => Promise<void>;
 }
 
@@ -21,7 +23,7 @@ const QUICK_COMMANDS = [
   '/say Hello from McServerDashboard!',
 ];
 
-export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
+export function ConsoleView({server, socket, canCommand = true, canPower = true, onLifecycle}: ConsoleViewProps) {
   const {notify} = useToast();
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [autoscroll, setAutoscroll] = useState(true);
@@ -277,87 +279,97 @@ export function ConsoleView({server, socket, onLifecycle}: ConsoleViewProps) {
             </div>
 
             {/* Command input bar */}
-            <form
-              onSubmit={handleSubmit}
-              className="flex items-center gap-2 border-t border-[#2c313c] bg-[#14171e] px-4 py-2.5"
-            >
-              <span className="font-mono text-sm font-semibold text-[#22c55e]">&gt;</span>
-              <input
-                type="text"
-                value={command}
-                onChange={(e) => setCommand(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder="Type a command... (e.g. 'list', 'tps', 'time set day', 'say Hello!')"
-                className="flex-1 bg-transparent font-mono text-sm text-white placeholder-slate-500 focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={sending || !command.trim() || !isOnline}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#2563eb] disabled:opacity-40"
+            {canCommand ? (
+              <form
+                onSubmit={handleSubmit}
+                className="flex items-center gap-2 border-t border-[#2c313c] bg-[#14171e] px-4 py-2.5"
               >
-                <Send size={13} />
-                Send
-              </button>
-            </form>
+                <span className="font-mono text-sm font-semibold text-[#22c55e]">&gt;</span>
+                <input
+                  type="text"
+                  value={command}
+                  onChange={(e) => setCommand(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder="Type a command... (e.g. 'list', 'tps', 'time set day', 'say Hello!')"
+                  className="flex-1 bg-transparent font-mono text-sm text-white placeholder-slate-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !command.trim() || !isOnline}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3b82f6] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#2563eb] disabled:opacity-40"
+                >
+                  <Send size={13} />
+                  Send
+                </button>
+              </form>
+            ) : (
+              <div className="border-t border-[#2c313c] bg-[#14171e] px-4 py-2.5 text-xs text-slate-500">
+                Read-only console access. You do not have permission to send commands.
+              </div>
+            )}
           </div>
 
           {/* Quick Commands */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="mr-1 text-xs font-medium text-slate-400">Quick Commands:</span>
-            {QUICK_COMMANDS.map((cmd) => (
-              <button
-                key={cmd}
-                type="button"
-                disabled={!isOnline || sending}
-                onClick={() => void runCommand(cmd)}
-                className="rounded-lg border border-[#2c313c] bg-[#1e2129] px-3 py-1.5 font-mono text-xs text-slate-200 transition-colors hover:border-[#3b82f6]/50 hover:bg-[#232732] disabled:opacity-40"
-              >
-                {cmd}
-              </button>
-            ))}
-          </div>
+          {canCommand && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mr-1 text-xs font-medium text-slate-400">Quick Commands:</span>
+              {QUICK_COMMANDS.map((cmd) => (
+                <button
+                  key={cmd}
+                  type="button"
+                  disabled={!isOnline || sending}
+                  onClick={() => void runCommand(cmd)}
+                  className="rounded-lg border border-[#2c313c] bg-[#1e2129] px-3 py-1.5 font-mono text-xs text-slate-200 transition-colors hover:border-[#3b82f6]/50 hover:bg-[#232732] disabled:opacity-40"
+                >
+                  {cmd}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Right Side Column */}
         <div className="space-y-5">
           {/* Container Lifecycle */}
-          <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-5">
-            <h2 className="mb-3.5 text-sm font-semibold text-white">Container Lifecycle</h2>
-            <div className="space-y-2.5">
-              <button
-                type="button"
-                disabled={isOnline || isStarting || isStopping}
-                onClick={() => void onLifecycle(server.id, 'start')}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#22c55e]/35 bg-[#22c55e]/15 py-2.5 text-sm font-medium text-[#4ade80] transition-colors hover:bg-[#22c55e]/25 disabled:opacity-40"
-              >
-                <Play size={15} /> Start Server
-              </button>
-              <button
-                type="button"
-                disabled={(!isOnline && !isStarting) || isStopping}
-                onClick={() => void onLifecycle(server.id, 'restart')}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#2c313c] bg-[#181b22] py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-[#232732] disabled:opacity-40"
-              >
-                <RotateCw size={15} /> Restart Server
-              </button>
-              <button
-                type="button"
-                disabled={(!isOnline && !isStarting) || isStopping}
-                onClick={() => void onLifecycle(server.id, 'stop')}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#eab308]/35 bg-[#eab308]/10 py-2.5 text-sm font-medium text-[#facc15] transition-colors hover:bg-[#eab308]/20 disabled:opacity-40"
-              >
-                <Square size={15} /> {isStopping ? 'Stopping...' : 'Stop Server'}
-              </button>
-              <button
-                type="button"
-                disabled={!isOnline && !isStarting && !isStopping}
-                onClick={() => void onLifecycle(server.id, 'kill')}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#ef4444]/35 bg-[#ef4444]/10 py-2.5 text-sm font-medium text-[#f87171] transition-colors hover:bg-[#ef4444]/20 disabled:opacity-40"
-              >
-                <Skull size={15} /> Kill Container
-              </button>
+          {canPower && (
+            <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-5">
+              <h2 className="mb-3.5 text-sm font-semibold text-white">Container Lifecycle</h2>
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={isOnline || isStarting || isStopping}
+                  onClick={() => void onLifecycle(server.id, 'start')}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#22c55e]/35 bg-[#22c55e]/15 py-2.5 text-sm font-medium text-[#4ade80] transition-colors hover:bg-[#22c55e]/25 disabled:opacity-40"
+                >
+                  <Play size={15} /> Start Server
+                </button>
+                <button
+                  type="button"
+                  disabled={(!isOnline && !isStarting) || isStopping}
+                  onClick={() => void onLifecycle(server.id, 'restart')}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#2c313c] bg-[#181b22] py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-[#232732] disabled:opacity-40"
+                >
+                  <RotateCw size={15} /> Restart Server
+                </button>
+                <button
+                  type="button"
+                  disabled={(!isOnline && !isStarting) || isStopping}
+                  onClick={() => void onLifecycle(server.id, 'stop')}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#eab308]/35 bg-[#eab308]/10 py-2.5 text-sm font-medium text-[#facc15] transition-colors hover:bg-[#eab308]/20 disabled:opacity-40"
+                >
+                  <Square size={15} /> {isStopping ? 'Stopping...' : 'Stop Server'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!isOnline && !isStarting && !isStopping}
+                  onClick={() => void onLifecycle(server.id, 'kill')}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#ef4444]/35 bg-[#ef4444]/10 py-2.5 text-sm font-medium text-[#f87171] transition-colors hover:bg-[#ef4444]/20 disabled:opacity-40"
+                >
+                  <Skull size={15} /> Kill Container
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Docker Isolation */}
           <div className="rounded-2xl border border-[#2c313c] bg-[#1e2129] p-5">
