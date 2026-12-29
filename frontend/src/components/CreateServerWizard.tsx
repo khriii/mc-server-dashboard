@@ -134,7 +134,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
         setVersions(res.versions);
         setVersionsSource(res.source);
         if (!modpack?.detected && res.versions.length > 0) {
-          setVersion(res.versions[0].id);
+          setVersion((prev) => (prev && res.versions.some((v) => v.id === prev) ? prev : res.versions[0].id));
         }
       })
       .catch(() => {
@@ -146,7 +146,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
     return () => {
       cancelled = true;
     };
-  }, [open, type, modpack?.detected]);
+  }, [open, type]);
 
   // Fetch specific Forge/NeoForge build versions when MC version changes
   useEffect(() => {
@@ -326,6 +326,20 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
     }
   }
 
+  function discardStagedModpack(token?: string) {
+    if (!token) return;
+    void apiRequest(`/api/servers/import-modpack/${encodeURIComponent(token)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  }
+
+  function handleDismissWizard() {
+    if (modpack?.importToken) {
+      discardStagedModpack(modpack.importToken);
+    }
+    onClose();
+  }
+
   const publicHost = host?.publicHost || 'localhost';
 
   return (
@@ -344,7 +358,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleDismissWizard}
             aria-label="Close wizard"
             className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
           >
@@ -560,7 +574,11 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
                     </div>
                     <button
                       type="button"
-                      onClick={() => setModpack(null)}
+                      onClick={() => {
+                        discardStagedModpack(modpack.importToken);
+                        setModpack(null);
+                        if (fileInputRef.current) fileInputRef.current.value = '';
+                      }}
                       className="rounded-lg border border-[#2c313c] px-2.5 py-1 text-xs text-slate-300 hover:text-white"
                     >
                       Remove
@@ -832,7 +850,7 @@ export function CreateServerWizard({open, host, onClose, onCreated}: CreateServe
         <div className="flex items-center justify-between border-t border-[#2c313c] bg-[#181b22]/60 px-6 py-4">
           <button
             type="button"
-            onClick={() => (step === 1 ? onClose() : setStep((s) => (s - 1) as 1 | 2 | 3))}
+            onClick={() => (step === 1 ? handleDismissWizard() : setStep((s) => (s - 1) as 1 | 2 | 3))}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#2c313c] bg-[#1e2129] px-4 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-[#232732]"
           >
             <ChevronLeft size={16} />

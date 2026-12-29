@@ -39,25 +39,80 @@ export function ConsoleView({server, socket, canCommand = true, canPower = true,
       return;
     }
 
+    const serverId = server.id;
     let cancelled = false;
-    apiRequest<{logs: LogLine[]}>(`/api/servers/${server.id}/logs?tail=180`)
+    let receivedSocketSync = false;
+    let syncingHistory = false;
+    let linesDuringSync: LogLine[] = [];
+    let hiddenAt: number | null = document.visibilityState === 'hidden' ? Date.now() : null;
+
+    setLogs([]);
+
+    const mergeHistoryWithPending = (history: LogLine[], pending: LogLine[]): LogLine[] => {
+      if (pending.length === 0) return history.slice(-500);
+      const historyIds = new Set(history.map((l) => l.id));
+      const uniquePending = pending.filter((l) => !historyIds.has(l.id));
+      // Trim exact raw overlap between end of history and start of live lines buffered during sync
+      let overlap = 0;
+      const maxCheck = Math.min(history.length, uniquePending.length, 25);
+      for (let len = maxCheck; len > 0; len--) {
+        let matched = true;
+        for (let i = 0; i < len; i++) {
+          if (history[history.length - len + i].raw !== uniquePending[i].raw) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          overlap = len;
+          break;
+        }
+      }
+      const tail = overlap > 0 ? uniquePending.slice(overlap) : uniquePending;
+      return [...history, ...tail].slice(-500);
+    };
+
+    apiRequest<{logs: LogLine[]}>(`/api/servers/${serverId}/logs?tail=180`)
       .then((res) => {
-        if (!cancelled) setLogs(res.logs);
+        if (!cancelled && !receivedSocketSync) {
+          setLogs(res.logs.slice(-500));
+        }
       })
       .catch(() => {
         // socket history fallback
       });
 
-    if (!socket) return;
+    if (!socket) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const joinConsole = () => {
+      if (cancelled || !socket.connected) return;
+      syncingHistory = true;
+      linesDuringSync = [];
+      socket.emit('console:join', serverId);
+    };
 
     const handleHistory = (payload: {serverId: string; logs: LogLine[]}) => {
-      if (payload.serverId === server.id) {
-        setLogs(payload.logs);
-      }
+      if (cancelled || payload.serverId !== serverId) return;
+      receivedSocketSync = true;
+      const pending = linesDuringSync;
+      linesDuringSync = [];
+      syncingHistory = false;
+      setLogs(mergeHistoryWithPending(payload.logs, pending));
     };
 
     const handleLine = (payload: {serverId: string; line: LogLine}) => {
-      if (payload.serverId !== server.id) return;
+      if (cancelled || payload.serverId !== serverId) return;
+      receivedSocketSync = true;
+      if (syncingHistory) {
+        linesDuringSync.push(payload.line);
+        if (linesDuringSync.length > 200) {
+          linesDuringSync.shift();
+        }
+      }
       setLogs((prev) => {
         if (prev.some((l) => l.id === payload.line.id)) return prev;
         const next = [...prev, payload.line];
@@ -65,15 +120,36 @@ export function ConsoleView({server, socket, canCommand = true, canPower = true,
       });
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+        return;
+      }
+      const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
+      hiddenAt = null;
+      if (socket.connected && awayMs >= 10_000) {
+        joinConsole();
+      }
+    };
+
     socket.on('console:history', handleHistory);
     socket.on('console:line', handleLine);
-    socket.emit('console:join', server.id);
+    socket.on('connect', joinConsole);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    if (socket.connected) {
+      joinConsole();
+    }
 
     return () => {
       cancelled = true;
-      socket.emit('console:leave', server.id);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      socket.off('connect', joinConsole);
       socket.off('console:history', handleHistory);
       socket.off('console:line', handleLine);
+      if (socket.connected) {
+        socket.emit('console:leave', serverId);
+      }
     };
   }, [server?.id, socket]);
 
@@ -253,6 +329,15 @@ export function ConsoleView({server, socket, canCommand = true, canPower = true,
             {/* Stream Output */}
             <div
               ref={scrollRef}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                if (distanceFromBottom > 48 && autoscroll) {
+                  setAutoscroll(false);
+                } else if (distanceFromBottom <= 16 && !autoscroll) {
+                  setAutoscroll(true);
+                }
+              }}
               className="h-[460px] overflow-y-auto px-4 py-3 font-mono text-[12.5px] leading-6"
             >
               {logs.length === 0 ? (

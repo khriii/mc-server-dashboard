@@ -5,11 +5,11 @@ import cookieParser from 'cookie-parser';
 import express from 'express';
 import {Server as SocketIOServer} from 'socket.io';
 import {config} from './config.js';
-import {findUserById, getServerById, listServers, mapUser, seedAdminFromEnv} from './db.js';
+import {findUserById, getAllocatedMemoryMb, getServerById, listServers, mapUser, seedAdminFromEnv} from './db.js';
 import {parseCookies, requireCsrfProtection, verifySessionToken} from './middleware/auth.js';
 import {createApiRouter} from './routes/api.js';
 import {startBackupScheduler} from './services/backups.js';
-import {buildHostResources, createRuntime, type LogStreamHandle} from './services/runtime.js';
+import {composeHostResources, createRuntime, type LogStreamHandle} from './services/runtime.js';
 import {syncSftpUsersFile} from './services/sftp.js';
 import {canAccessServer, hasPermission} from './types.js';
 import {isOriginAllowedForHost, sanitizeCommand, sanitizeId} from './utils/security.js';
@@ -182,6 +182,7 @@ export async function startServer(): Promise<void> {
       }
 
       const history = await runtime.getRecentLogs(server, 150);
+      if (!socket.connected || !joinedRooms.has(serverId)) return;
       socket.emit('console:history', {serverId, logs: history});
     });
 
@@ -240,20 +241,25 @@ export async function startServer(): Promise<void> {
   });
 
   // Periodic live metrics broadcast scoped per socket user access
+  let metricsInFlight = false;
   const metricsTimer = setInterval(async () => {
-    if (io.engine.clientsCount === 0) return;
+    if (metricsInFlight || io.engine.clientsCount === 0) return;
+    metricsInFlight = true;
     try {
       const records = listServers();
       const metricsById = new Map<string, Awaited<ReturnType<typeof runtime.getServerMetrics>>>();
       const memoryById = new Map<string, number>();
 
-      await Promise.all(
-        records.map(async (srv) => {
+      const [dockerStatus, specs] = await Promise.all([
+        runtime.getDockerStatus(),
+        runtime.getHostSpecs(),
+        ...records.map(async (srv) => {
           const metrics = await runtime.getServerMetrics(srv);
           metricsById.set(srv.id, metrics);
           memoryById.set(srv.id, srv.memoryMb);
-        })
-      );
+        }),
+      ]);
+      const totalAllocatedMemoryMb = getAllocatedMemoryMb();
 
       for (const socket of io.sockets.sockets.values()) {
         const fresh = getFreshSocketUser(socket);
@@ -271,7 +277,7 @@ export async function startServer(): Promise<void> {
           scopedMap[srv.id] = m;
           scopedHostInput.push({memoryMb: memoryById.get(srv.id) || 0, metrics: m});
         }
-        const host = await buildHostResources(runtime, scopedHostInput);
+        const host = composeHostResources(dockerStatus, specs, runtime.isDemo, scopedHostInput, totalAllocatedMemoryMb);
         socket.emit('metrics:update', {
           metricsMap: scopedMap,
           host: isAdmin ? host : {...host, dataDir: '/data'},
@@ -279,6 +285,8 @@ export async function startServer(): Promise<void> {
       }
     } catch {
       // keep interval alive
+    } finally {
+      metricsInFlight = false;
     }
   }, 2500);
   metricsTimer.unref();

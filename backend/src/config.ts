@@ -24,13 +24,47 @@ const rawSftpUsersFile = process.env.SFTP_USERS_FILE || path.join(workspaceDataR
 
 const dataDir = ensureWritableDir(rawDataDir, path.join(workspaceDataRoot, 'servers'));
 const backupsDir = ensureWritableDir(rawBackupsDir, path.join(workspaceDataRoot, 'backups'));
-ensureWritableDir(path.dirname(rawDbPath), workspaceDataRoot);
-ensureWritableDir(path.dirname(rawSftpUsersFile), path.join(workspaceDataRoot, 'sftp'));
+function resolveJwtSecret(secretDir: string): string {
+  const envSecret = process.env.JWT_SECRET?.trim() || '';
+  if (envSecret.length >= 16) {
+    return envSecret;
+  }
 
-// Keep session secret in env or generate ephemeral in-memory secret
-const jwtSecret = process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 16
-  ? process.env.JWT_SECRET.trim()
-  : crypto.randomBytes(32).toString('hex');
+  const secretPath = path.join(secretDir, '.jwt-secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      const stored = fs.readFileSync(secretPath, 'utf8').trim();
+      if (stored.length >= 16) {
+        console.warn(
+          '[Config] JWT_SECRET env var is missing or shorter than 16 chars. Using persisted secret file; set JWT_SECRET in .env for explicit production management.'
+        );
+        return stored;
+      }
+    }
+  } catch {
+    // fall through to regenerate
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(secretDir, {recursive: true});
+    const tmpPath = `${secretPath}.tmp-${process.pid}`;
+    fs.writeFileSync(tmpPath, `${generated}\n`, {encoding: 'utf8', mode: 0o600});
+    fs.renameSync(tmpPath, secretPath);
+    console.warn(
+      `[Config] JWT_SECRET env var is missing or shorter than 16 chars. Generated and saved a persistent secret to ${secretPath}; set JWT_SECRET in .env for explicit production management.`
+    );
+  } catch (err) {
+    console.warn(
+      `[Config] Could not persist auto-generated JWT_SECRET to ${secretPath}: ${(err as Error).message}. Encrypted credentials may be lost on restart.`
+    );
+  }
+  return generated;
+}
+
+const jwtSecretDir = ensureWritableDir(path.dirname(rawDbPath), workspaceDataRoot);
+ensureWritableDir(path.dirname(rawSftpUsersFile), path.join(workspaceDataRoot, 'sftp'));
+const jwtSecret = resolveJwtSecret(jwtSecretDir);
 
 export const config = {
   port: Number.parseInt(process.env.PORT || '3000', 10) || 3000,

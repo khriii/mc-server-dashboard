@@ -183,27 +183,36 @@ export function FileManagerView({
   const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
 
   const serverId = server?.id ?? null;
+  const loadReqRef = useRef(0);
 
   const loadDirectory = useCallback(
     async (relPath: string, targetId = serverId) => {
       if (!targetId) return;
+      const reqId = ++loadReqRef.current;
       setLoading(true);
       try {
         const res = await apiRequest<{path: string; entries: FileEntry[]}>(
           `/api/servers/${targetId}/files?path=${encodeURIComponent(relPath)}`
         );
+        if (reqId !== loadReqRef.current) return;
         setCurrentPath(res.path);
         setEntries(res.entries);
       } catch (err) {
-        notify(err instanceof ApiError ? err.message : 'Failed to list directory', 'error');
+        if (reqId === loadReqRef.current) {
+          notify(err instanceof ApiError ? err.message : 'Failed to list directory', 'error');
+        }
       } finally {
-        setLoading(false);
+        if (reqId === loadReqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [serverId, notify]
   );
 
   useEffect(() => {
+    let cancelled = false;
+    loadReqRef.current++;
     setCurrentPath('');
     setEditingFile(null);
     setEditorMaximized(false);
@@ -220,11 +229,18 @@ export function FileManagerView({
     }
     if (canViewSftp) {
       apiRequest<SftpCredentials>(`/api/servers/${serverId}/sftp`)
-        .then((res) => setSftp(res))
-        .catch(() => setSftp(null));
+        .then((res) => {
+          if (!cancelled) setSftp(res);
+        })
+        .catch(() => {
+          if (!cancelled) setSftp(null);
+        });
     } else {
       setSftp(null);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [serverId, canViewFiles, canViewSftp, loadDirectory]);
 
   // Prevent browser from navigating away if user drops a file/folder slightly outside the drop zone
@@ -256,6 +272,7 @@ export function FileManagerView({
     if (!server || (items.length === 0 && emptyDirs.length === 0)) return;
     setUploading(true);
     const total = items.length;
+    let anyUploaded = false;
     try {
       if (items.length === 0 && emptyDirs.length > 0) {
         setUploadProgress(`Creating ${emptyDirs.length} folder${emptyDirs.length > 1 ? 's' : ''}...`);
@@ -266,6 +283,7 @@ export function FileManagerView({
           method: 'POST',
           body: form,
         });
+        anyUploaded = true;
       } else {
         const batches = createUploadBatches(items);
         let sent = 0;
@@ -287,6 +305,7 @@ export function FileManagerView({
             method: 'POST',
             body: form,
           });
+          anyUploaded = true;
           sent += batch.length;
         }
       }
@@ -297,6 +316,9 @@ export function FileManagerView({
       await loadDirectory(currentPath);
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Upload failed', 'error');
+      if (anyUploaded) {
+        await loadDirectory(currentPath);
+      }
     } finally {
       setUploading(false);
       setUploadProgress(null);
@@ -818,15 +840,6 @@ export function FileManagerView({
                 })}
               </tbody>
             </table>
-          </div>
-        )}
-
-        {dragActive && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#181b22]/85">
-            <div className="rounded-2xl border border-dashed border-[#3b82f6] bg-[#1e2129] px-8 py-6 text-center">
-              <Upload size={26} className="mx-auto mb-2 text-[#3b82f6]" />
-              <p className="text-sm font-medium text-white">Drop files to upload to /{currentPath || 'data'}</p>
-            </div>
           </div>
         )}
       </div>

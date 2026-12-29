@@ -1,5 +1,5 @@
 import {AlertTriangle, Archive, Download, Plus, RefreshCw, RotateCcw, Save, Settings2, Trash2, X} from 'lucide-react';
-import {useCallback, useEffect, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {formatBytes} from '../i18n';
 import {apiRequest, ApiError} from '../lib/api';
 import type {BackupRecord, BackupSettings, ServerSummary} from '../types';
@@ -11,6 +11,7 @@ interface BackupsViewProps {
   canCreate?: boolean;
   canRestore?: boolean;
   canDelete?: boolean;
+  onServerUpdated?: (updated: ServerSummary) => void;
 }
 
 const FREQUENCY_PRESETS = [
@@ -27,9 +28,16 @@ function formatFrequency(hours: number): string {
   return `every ${hours}h`;
 }
 
-export function BackupsView({server, canCreate = true, canRestore = true, canDelete = true}: BackupsViewProps) {
+export function BackupsView({
+  server,
+  canCreate = true,
+  canRestore = true,
+  canDelete = true,
+  onServerUpdated,
+}: BackupsViewProps) {
   const {notify} = useToast();
   const serverId = server?.id ?? null;
+  const loadReqRef = useRef(0);
 
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [settings, setSettings] = useState<BackupSettings | null>(null);
@@ -57,23 +65,30 @@ export function BackupsView({server, canCreate = true, canRestore = true, canDel
   const loadBackups = useCallback(
     async (targetId = serverId) => {
       if (!targetId) return;
+      const reqId = ++loadReqRef.current;
       setLoading(true);
       try {
         const res = await apiRequest<{backups: BackupRecord[]; settings: BackupSettings}>(
           `/api/servers/${targetId}/backups`
         );
+        if (reqId !== loadReqRef.current) return;
         setBackups(res.backups);
         setSettings(res.settings);
       } catch (err) {
-        notify(err instanceof ApiError ? err.message : 'Failed to load backups', 'error');
+        if (reqId === loadReqRef.current) {
+          notify(err instanceof ApiError ? err.message : 'Failed to load backups', 'error');
+        }
       } finally {
-        setLoading(false);
+        if (reqId === loadReqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [serverId, notify]
   );
 
   useEffect(() => {
+    loadReqRef.current++;
     setConfigOpen(false);
     setRestoreTarget(null);
     setDeleteTarget(null);
@@ -187,10 +202,13 @@ export function BackupsView({server, canCreate = true, canRestore = true, canDel
     if (!server || !restoreTarget || !restoreAck) return;
     setRestoring(true);
     try {
-      const res = await apiRequest<{ok: boolean; restarted: boolean}>(
+      const res = await apiRequest<{ok: boolean; restarted: boolean; server?: ServerSummary}>(
         `/api/servers/${server.id}/backups/${restoreTarget.id}/restore`,
         {method: 'POST'}
       );
+      if (res.server && onServerUpdated) {
+        onServerUpdated(res.server);
+      }
       notify(
         res.restarted
           ? `Restored ${restoreTarget.filename} and restarted server`
@@ -404,6 +422,9 @@ export function BackupsView({server, canCreate = true, canRestore = true, canDel
                         {p.label}
                       </option>
                     ))}
+                    {!FREQUENCY_PRESETS.some((p) => p.hours === draftInterval) && (
+                      <option value="custom">Custom (every {draftInterval} hours)</option>
+                    )}
                   </select>
                 </div>
 

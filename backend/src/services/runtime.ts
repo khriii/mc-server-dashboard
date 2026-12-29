@@ -4,6 +4,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import {PassThrough} from 'stream';
+import {StringDecoder} from 'string_decoder';
 import Docker from 'dockerode';
 import {config} from '../config.js';
 import type {HostResources, LogLine, ServerMetrics, ServerRecord, ServerStatus} from '../types.js';
@@ -60,6 +61,14 @@ const ANSI_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
 
 function stripAnsi(input: string): string {
   return input.replace(ANSI_RE, '');
+}
+
+const DOCKER_TS_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s?/;
+
+export function stripDockerTimestampPrefix(raw: string): {ts: string | null; text: string} {
+  const match = raw.match(DOCKER_TS_RE);
+  if (!match) return {ts: null, text: raw};
+  return {ts: match[1], text: raw.slice(match[0].length)};
 }
 
 function parseLogLine(raw: string, seq: number): LogLine {
@@ -212,10 +221,17 @@ export class DockerRuntime implements ContainerRuntime {
     } else {
       const raw = fs.readFileSync(propsPath, 'utf8');
       const props = parseProperties(raw);
-      if (props['enable-rcon'] !== 'true' || !props['rcon.password'] || props['rcon.password'] !== server.rconPassword) {
+      if (
+        props['server-port'] !== '25565' ||
+        props['enable-rcon'] !== 'true' ||
+        props['rcon.port'] !== '25575' ||
+        !props['rcon.password'] ||
+        props['rcon.password'] !== server.rconPassword
+      ) {
         fs.writeFileSync(
           propsPath,
           updateProperties(raw, {
+            'server-port': '25565',
             'enable-rcon': 'true',
             'rcon.port': '25575',
             'rcon.password': server.rconPassword,
@@ -257,8 +273,8 @@ export class DockerRuntime implements ContainerRuntime {
 
   async createContainer(server: ServerRecord, startAfter = false): Promise<string> {
     await this.ensureServerFiles(server);
-    const java = detectJavaRuntime(server.version);
-    const image = getItzgImage(java.javaTag);
+    const javaTag = server.javaTag || detectJavaRuntime(server.version).javaTag;
+    const image = getItzgImage(javaTag);
     await this.ensureImage(image, server.id);
 
     const env = [
@@ -326,14 +342,70 @@ export class DockerRuntime implements ContainerRuntime {
 
     if (startAfter) {
       this.emitter.emit('status', server.id, 'starting');
-      await container.start();
+      try {
+        await container.start();
+      } catch (err) {
+        await container.remove({force: true}).catch(() => {});
+        this.emitter.emit('status', server.id, 'error');
+        throw err;
+      }
     }
     return container.id;
   }
 
   async recreateContainer(server: ServerRecord, wasRunning: boolean): Promise<string> {
-    await this.removeContainerOnly(server);
-    return this.createContainer(server, wasRunning);
+    // 1. Ensure server files & pull required image BEFORE touching the existing container
+    await this.ensureServerFiles(server);
+    const javaTag = server.javaTag || detectJavaRuntime(server.version).javaTag;
+    const image = getItzgImage(javaTag);
+    await this.ensureImage(image, server.id);
+
+    const oldContainer = await this.getContainer(server);
+    const rollbackName = `${server.containerName}-rollback-${Date.now()}`;
+    let renamedOld = false;
+    let stoppedOld = false;
+
+    if (oldContainer) {
+      try {
+        const inspect = await oldContainer.inspect();
+        if (inspect?.State?.Running) {
+          await oldContainer.stop({t: 15});
+          stoppedOld = true;
+        }
+      } catch {
+        // ignore if already stopped
+      }
+      await oldContainer.rename({name: rollbackName});
+      renamedOld = true;
+    }
+
+    try {
+      const newContainerId = await this.createContainer(server, wasRunning);
+      if (oldContainer) {
+        await oldContainer.remove({force: true}).catch(() => {});
+      }
+      return newContainerId;
+    } catch (err) {
+      // Remove any newly created container that shares the target name (never touch oldContainer)
+      try {
+        const candidate = this.docker.getContainer(server.containerName);
+        const info = await candidate.inspect().catch(() => null);
+        if (info && (!oldContainer || info.Id !== oldContainer.id)) {
+          await candidate.remove({force: true}).catch(() => {});
+        }
+      } catch {
+        // best effort
+      }
+
+      // Restore the old container name and restart it if we had stopped it
+      if (oldContainer && renamedOld) {
+        await oldContainer.rename({name: server.containerName}).catch(() => {});
+        if (wasRunning && stoppedOld) {
+          await oldContainer.start().catch(() => {});
+        }
+      }
+      throw err;
+    }
   }
 
   private async getContainer(server: ServerRecord): Promise<Docker.Container | null> {
@@ -389,15 +461,21 @@ export class DockerRuntime implements ContainerRuntime {
     this.stoppingServers.add(server.id);
     this.emitter.emit('status', server.id, 'stopping');
     this.emitSystemLog(server.id, '[McServerDashboard] Stopping server gracefully...');
+    let stopError: unknown = null;
     try {
       // itzg/minecraft-server's mc-server-runner handles SIGTERM gracefully
       // (flushing worlds and stopping cleanly), avoiding double-stop RCON errors.
       await container.stop({t: 30});
     } catch (err) {
       const code = (err as {statusCode?: number}).statusCode;
-      if (code !== 304) throw err;
+      if (code !== 304) stopError = err;
     } finally {
       this.stoppingServers.delete(server.id);
+    }
+    if (stopError) {
+      const refreshed = await container.inspect().catch(() => null);
+      this.emitter.emit('status', server.id, refreshed?.State?.Running ? 'online' : 'offline');
+      throw stopError;
     }
     this.playerCache.delete(server.id);
     this.emitter.emit('status', server.id, 'offline');
@@ -405,16 +483,29 @@ export class DockerRuntime implements ContainerRuntime {
   }
 
   async killServer(server: ServerRecord): Promise<void> {
+    if (this.stoppingServers.has(server.id)) {
+      throw new Error('Server is currently stopping. Please wait a moment.');
+    }
     const container = await this.getContainer(server);
     if (!container) return;
+    this.stoppingServers.add(server.id);
     this.emitter.emit('status', server.id, 'stopping');
     this.emitSystemLog(server.id, '[McServerDashboard] Force killing container (SIGKILL)...');
+    let killError: unknown = null;
     try {
       await container.kill({signal: 'SIGKILL'});
     } catch (err) {
       const code = (err as {statusCode?: number}).statusCode;
-      if (code !== 409 && code !== 304) throw err;
+      if (code !== 409 && code !== 304) killError = err;
+    } finally {
+      this.stoppingServers.delete(server.id);
     }
+    if (killError) {
+      const refreshed = await container.inspect().catch(() => null);
+      this.emitter.emit('status', server.id, refreshed?.State?.Running ? 'online' : 'offline');
+      throw killError;
+    }
+    this.playerCache.delete(server.id);
     this.emitter.emit('status', server.id, 'offline');
     this.emitSystemLog(server.id, '[McServerDashboard] Container terminated.');
   }
@@ -566,7 +657,8 @@ export class DockerRuntime implements ContainerRuntime {
       const cpuPercent = Math.min(100, Math.round((cpuRaw / Math.max(0.5, server.cpuCores)) * 10) / 10);
 
       const memUsageBytes = stats.memory_stats?.usage || 0;
-      const memCacheBytes = stats.memory_stats?.stats?.cache || 0;
+      const memStats = (stats.memory_stats?.stats || {}) as Record<string, number | undefined>;
+      const memCacheBytes = memStats.inactive_file ?? memStats.cache ?? 0;
       const memUsedMb = Math.max(0, Math.round((memUsageBytes - memCacheBytes) / (1024 * 1024)));
       const memLimitMb = server.memoryMb;
       const memoryPercent = Math.min(100, Math.round((memUsedMb / Math.max(1, memLimitMb)) * 100));
@@ -633,15 +725,24 @@ export class DockerRuntime implements ContainerRuntime {
 
   private stripDockerHeaders(buf: Buffer | string): string {
     if (typeof buf === 'string') return buf;
+    if (buf.length === 0) return '';
     const chunks: string[] = [];
     let offset = 0;
     while (offset + 8 <= buf.length) {
       const streamType = buf[offset];
-      if (streamType !== 0 && streamType !== 1 && streamType !== 2) {
+      if (
+        (streamType !== 0 && streamType !== 1 && streamType !== 2) ||
+        buf[offset + 1] !== 0 ||
+        buf[offset + 2] !== 0 ||
+        buf[offset + 3] !== 0
+      ) {
         return buf.toString('utf8');
       }
       const size = buf.readUInt32BE(offset + 4);
-      if (offset + 8 + size > buf.length) break;
+      if (offset + 8 + size > buf.length) {
+        chunks.push(buf.subarray(offset + 8).toString('utf8'));
+        break;
+      }
       chunks.push(buf.subarray(offset + 8, offset + 8 + size).toString('utf8'));
       offset += 8 + size;
     }
@@ -650,60 +751,249 @@ export class DockerRuntime implements ContainerRuntime {
 
   attachLogStream(server: ServerRecord, onLine: (line: LogLine) => void): LogStreamHandle {
     let closed = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let activeStream: NodeJS.ReadableStream | null = null;
+    let activeAuxStreams: PassThrough[] = [];
+    let activeContainerId: string | null = null;
+    let lastDockerTs: string | null = null;
+    let hasConnectedOnce = false;
+    let waitingSinceSec: number | null = null;
+
+    const seenKeys = new Set<string>();
+    const seenOrder: string[] = [];
+    const rememberKey = (key: string): boolean => {
+      if (seenKeys.has(key)) return false;
+      seenKeys.add(key);
+      seenOrder.push(key);
+      if (seenOrder.length > 500) {
+        const oldest = seenOrder.shift();
+        if (oldest) seenKeys.delete(oldest);
+      }
+      return true;
+    };
+
     const offSystem = this.onLogLine((id, line) => {
       if (id === server.id && !closed) onLine(line);
     });
 
-    this.getContainer(server)
-      .then((container) => {
-        if (!container || closed) return;
-        return container.logs({follow: true, stdout: true, stderr: true, tail: 0});
-      })
-      .then((stream) => {
-        if (!stream || closed) return;
-        activeStream = stream;
-        let remainder = '';
-        stream.on('data', (chunk: Buffer) => {
-          if (closed) return;
-          const text = this.stripDockerHeaders(chunk);
-          remainder += text;
+    const destroyStreamSafe = (s: unknown) => {
+      if (s && typeof s === 'object' && 'destroy' in s && typeof (s as {destroy: () => void}).destroy === 'function') {
+        try {
+          (s as {destroy: () => void}).destroy();
+        } catch {
+          // ignore destroy errors
+        }
+      }
+    };
+
+    const destroyActiveStreams = () => {
+      const main = activeStream;
+      const aux = activeAuxStreams;
+      activeStream = null;
+      activeAuxStreams = [];
+      for (const s of aux) destroyStreamSafe(s);
+      destroyStreamSafe(main);
+    };
+
+    const createLineDecoder = (onRawLine: (raw: string) => void) => {
+      const decoder = new StringDecoder('utf8');
+      let remainder = '';
+      return {
+        push(chunk: Buffer | string) {
+          remainder += typeof chunk === 'string' ? chunk : decoder.write(chunk);
           const lines = remainder.split('\n');
-          remainder = lines.pop() || '';
-          for (const raw of lines) {
-            if (raw.trim().length > 0) {
-              onLine(parseLogLine(raw, ++this.logSeq));
-            }
+          remainder = lines.pop() ?? '';
+          for (const raw of lines) onRawLine(raw);
+        },
+        flush() {
+          remainder += decoder.end();
+          if (remainder.length > 0) {
+            const tail = remainder;
+            remainder = '';
+            onRawLine(tail);
           }
-        });
-        const syncStoppedStatus = async () => {
-          if (closed) return;
-          const c = await this.getContainer(server).catch(() => null);
-          if (!c) {
-            this.playerCache.delete(server.id);
-            this.emitter.emit('status', server.id, 'offline');
-            return;
+        },
+      };
+    };
+
+    let lastDockerTsMs = -1;
+    const emitDockerLine = (rawLine: string) => {
+      if (closed) return;
+      const {ts, text} = stripDockerTimestampPrefix(rawLine);
+      if (ts) {
+        const tsMs = Date.parse(ts);
+        if (Number.isFinite(tsMs) && tsMs >= lastDockerTsMs) {
+          lastDockerTs = ts;
+          lastDockerTsMs = tsMs;
+        } else if (!lastDockerTs) {
+          lastDockerTs = ts;
+        }
+      }
+      if (text.trim().length === 0) return;
+      if (ts && !rememberKey(`${ts}|${text}`)) return;
+      onLine(parseLogLine(text, ++this.logSeq));
+    };
+
+    const scheduleReconnect = (delayMs = 1500) => {
+      if (closed || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connect();
+      }, delayMs);
+      if (typeof reconnectTimer.unref === 'function') {
+        reconnectTimer.unref();
+      }
+    };
+
+    const markOfflineIfChanged = () => {
+      if (activeContainerId !== null) {
+        this.playerCache.delete(server.id);
+        this.emitter.emit('status', server.id, 'offline');
+      }
+      if (waitingSinceSec === null) {
+        waitingSinceSec = Math.max(0, Math.floor(Date.now() / 1000) - 1);
+      }
+    };
+
+    const connect = async (): Promise<void> => {
+      if (closed) return;
+      try {
+        const container = await this.getContainer(server).catch(() => null);
+        if (closed) return;
+        if (!container) {
+          markOfflineIfChanged();
+          activeContainerId = null;
+          lastDockerTs = null;
+          seenKeys.clear();
+          seenOrder.length = 0;
+          scheduleReconnect(1500);
+          return;
+        }
+
+        const info = await container.inspect().catch(() => null);
+        if (closed) return;
+        if (!info?.State?.Running) {
+          markOfflineIfChanged();
+          if (activeContainerId && info?.Id && activeContainerId !== info.Id) {
+            lastDockerTs = null;
+            seenKeys.clear();
+            seenOrder.length = 0;
           }
-          const info = await c.inspect().catch(() => null);
-          if (!info?.State?.Running) {
-            this.playerCache.delete(server.id);
-            this.emitter.emit('status', server.id, 'offline');
-          }
+          scheduleReconnect(1500);
+          return;
+        }
+
+        const containerId = info.Id || server.containerName;
+        const isNewContainer = activeContainerId !== null && activeContainerId !== containerId;
+        if (isNewContainer) {
+          lastDockerTs = null;
+          seenKeys.clear();
+          seenOrder.length = 0;
+        }
+
+        const logOpts: Docker.ContainerLogsOptions & {follow: true} = {
+          follow: true,
+          stdout: true,
+          stderr: true,
+          timestamps: true,
         };
-        stream.on('end', () => void syncStoppedStatus());
-        stream.on('close', () => void syncStoppedStatus());
-      })
-      .catch(() => {
-        // container stopped or unavailable
-      });
+
+        if (lastDockerTs && !isNewContainer) {
+          const tsMs = Date.parse(lastDockerTs);
+          if (Number.isFinite(tsMs)) {
+            logOpts.since = Math.max(0, Math.floor(tsMs / 1000) - 1);
+          } else {
+            logOpts.tail = 50;
+          }
+        } else if (isNewContainer) {
+          logOpts.tail = 100;
+        } else if (waitingSinceSec !== null) {
+          logOpts.since = waitingSinceSec;
+        } else if (!hasConnectedOnce) {
+          logOpts.tail = 0;
+        } else {
+          logOpts.tail = 50;
+        }
+
+        activeContainerId = containerId;
+        hasConnectedOnce = true;
+        waitingSinceSec = null;
+
+        const stream = await container.logs(logOpts);
+        if (closed || !stream) {
+          destroyStreamSafe(stream);
+          return;
+        }
+
+        activeStream = stream;
+        const stdoutDec = createLineDecoder(emitDockerLine);
+        const stderrDec = createLineDecoder(emitDockerLine);
+
+        if (info.Config?.Tty) {
+          stream.on('data', (chunk: Buffer | string) => {
+            if (!closed) stdoutDec.push(chunk);
+          });
+        } else {
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          activeAuxStreams = [stdout, stderr];
+          stdout.on('data', (chunk: Buffer) => {
+            if (!closed) stdoutDec.push(chunk);
+          });
+          stderr.on('data', (chunk: Buffer) => {
+            if (!closed) stderrDec.push(chunk);
+          });
+          stdout.on('error', () => {
+            // handled via source stream lifecycle
+          });
+          stderr.on('error', () => {
+            // handled via source stream lifecycle
+          });
+          this.docker.modem.demuxStream(stream, stdout, stderr);
+        }
+
+        let finished = false;
+        const handleStreamDone = () => {
+          if (finished) return;
+          finished = true;
+          stdoutDec.flush();
+          stderrDec.flush();
+          destroyActiveStreams();
+          if (closed) return;
+          void (async () => {
+            const c = await this.getContainer(server).catch(() => null);
+            const latest = c ? await c.inspect().catch(() => null) : null;
+            if (!closed && (!c || !latest?.State?.Running)) {
+              this.playerCache.delete(server.id);
+              this.emitter.emit('status', server.id, 'offline');
+              if (waitingSinceSec === null) {
+                waitingSinceSec = Math.max(0, Math.floor(Date.now() / 1000) - 1);
+              }
+            }
+          })();
+          scheduleReconnect(1500);
+        };
+
+        stream.on('end', handleStreamDone);
+        stream.on('close', handleStreamDone);
+        stream.on('error', handleStreamDone);
+      } catch {
+        destroyActiveStreams();
+        if (!closed) scheduleReconnect(1500);
+      }
+    };
+
+    void connect();
 
     return {
       stop: () => {
         closed = true;
-        offSystem();
-        if (activeStream && 'destroy' in activeStream && typeof (activeStream as {destroy: () => void}).destroy === 'function') {
-          (activeStream as {destroy: () => void}).destroy();
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
         }
+        offSystem();
+        destroyActiveStreams();
       },
     };
   }
@@ -839,7 +1129,26 @@ export class DemoRuntime implements ContainerRuntime {
     }
     const propsPath = path.join(server.dataDir, 'server.properties');
     if (!fs.existsSync(propsPath)) {
-      fs.writeFileSync(propsPath, DEFAULT_SERVER_PROPERTIES(server.motd, 25565), 'utf8');
+      fs.writeFileSync(propsPath, DEFAULT_SERVER_PROPERTIES(server.motd, 25565, server.rconPassword), 'utf8');
+    } else {
+      const raw = fs.readFileSync(propsPath, 'utf8');
+      const props = parseProperties(raw);
+      if (
+        props['server-port'] !== '25565' ||
+        props['enable-rcon'] !== 'true' ||
+        props['rcon.port'] !== '25575' ||
+        (server.rconPassword && props['rcon.password'] !== server.rconPassword)
+      ) {
+        const updates: Record<string, string> = {
+          'server-port': '25565',
+          'enable-rcon': 'true',
+          'rcon.port': '25575',
+        };
+        if (server.rconPassword) {
+          updates['rcon.password'] = server.rconPassword;
+        }
+        fs.writeFileSync(propsPath, updateProperties(raw, updates), 'utf8');
+      }
     }
     const eulaPath = path.join(server.dataDir, 'eula.txt');
     if (!fs.existsSync(eulaPath)) {
@@ -1052,15 +1361,20 @@ export function createRuntime(): ContainerRuntime {
   return config.demoMode ? new DemoRuntime() : new DockerRuntime();
 }
 
-export async function buildHostResources(runtime: ContainerRuntime, servers: {metrics: ServerMetrics; memoryMb: number}[]): Promise<HostResources> {
-  const [dockerStatus, specs] = await Promise.all([runtime.getDockerStatus(), runtime.getHostSpecs()]);
-  const memoryAllocatedMb = servers.reduce((sum, s) => sum + s.memoryMb, 0);
+export function composeHostResources(
+  dockerStatus: {connected: boolean; error: string | null},
+  specs: HostSpecs,
+  isDemo: boolean,
+  servers: {metrics: ServerMetrics; memoryMb: number}[],
+  totalAllocatedMemoryMb?: number
+): HostResources {
+  const memoryAllocatedMb = totalAllocatedMemoryMb ?? servers.reduce((sum, s) => sum + s.memoryMb, 0);
   const runningCount = servers.filter((s) => s.metrics.status === 'online' || s.metrics.status === 'starting').length;
   const totalPlayersOnline = servers.reduce((sum, s) => sum + s.metrics.playersOnline, 0);
   return {
     dockerConnected: dockerStatus.connected,
     dockerError: dockerStatus.error,
-    demoMode: runtime.isDemo,
+    demoMode: isDemo,
     dockerOs: specs.dockerOs,
     isWsl: specs.isWsl,
     hostSpecsSource: specs.hostSpecsSource,
@@ -1080,4 +1394,13 @@ export async function buildHostResources(runtime: ContainerRuntime, servers: {me
     runningCount,
     totalPlayersOnline,
   };
+}
+
+export async function buildHostResources(
+  runtime: ContainerRuntime,
+  servers: {metrics: ServerMetrics; memoryMb: number}[],
+  totalAllocatedMemoryMb?: number
+): Promise<HostResources> {
+  const [dockerStatus, specs] = await Promise.all([runtime.getDockerStatus(), runtime.getHostSpecs()]);
+  return composeHostResources(dockerStatus, specs, runtime.isDemo, servers, totalAllocatedMemoryMb);
 }

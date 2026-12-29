@@ -37,6 +37,52 @@ const TOGGLE_FIELDS = [
   {key: 'enable-command-block', label: 'Command Blocks'},
 ] as const;
 
+const MANAGED_PROPERTY_KEYS = new Set(['server-port', 'rcon.port', 'rcon.password', 'enable-rcon']);
+
+function parsePropertiesClient(raw: string): Record<string, string> {
+  const entries: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) continue;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex === -1) continue;
+    const key = trimmed.slice(0, eqIndex).trim();
+    const val = trimmed.slice(eqIndex + 1).trim();
+    if (key && key !== 'rcon.password') entries[key] = val;
+  }
+  return entries;
+}
+
+function updatePropertiesClient(raw: string, updates: Record<string, string>): string {
+  const lines = raw.split(/\r?\n/);
+  const remaining = new Map<string, string>();
+  for (const [k, v] of Object.entries(updates)) {
+    if (MANAGED_PROPERTY_KEYS.has(k)) continue;
+    if (/[\r\n\0=:\s]/.test(k)) continue;
+    const key = k.trim();
+    if (!key || key.startsWith('#') || key.startsWith('!')) continue;
+    remaining.set(key, String(v).replace(/[\r\n\0]/g, ' '));
+  }
+  const output = lines.map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('!')) return line;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex === -1) return line;
+    const key = trimmed.slice(0, eqIndex).trim();
+    if (remaining.has(key)) {
+      const nextVal = remaining.get(key)!;
+      remaining.delete(key);
+      return `${key}=${nextVal}`;
+    }
+    return line;
+  });
+  if (remaining.size > 0) {
+    if (output.length > 0 && output[output.length - 1] !== '') output.push('');
+    for (const [k, v] of remaining.entries()) output.push(`${k}=${v}`);
+  }
+  return output.join('\n').replace(/\n*$/, '\n');
+}
+
 export function ServerConfigView({
   server,
   host,
@@ -55,7 +101,7 @@ export function ServerConfigView({
   const [saving, setSaving] = useState(false);
 
   // Container resources state
-  const maxRam = Math.max(2048, host?.memoryTotalMb ?? 8192);
+  const maxRam = Math.max(1024, host?.memoryTotalMb ?? 8192);
   const maxCpu = Math.max(1, host?.cpuCoresTotal ?? 4);
   const [memoryMb, setMemoryMb] = useState(2048);
   const [memoryInput, setMemoryInput] = useState('2048');
@@ -123,7 +169,7 @@ export function ServerConfigView({
       setRaw(res.raw);
       setProps(res.properties);
       setDirty(false);
-      if (res.properties.motd) {
+      if (typeof res.properties.motd === 'string') {
         onServerUpdated({...server, motd: res.properties.motd});
       }
       notify(restart ? 'Saved server.properties and restarted server' : 'Saved server.properties. Restart to apply.', 'success');
@@ -162,6 +208,10 @@ export function ServerConfigView({
       return;
     }
     const parsedPort = Number.parseInt(port, 10);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+      notify('Port must be between 1024 and 65535', 'error');
+      return;
+    }
     if (parsedPort !== server.port && portCheck && !portCheck.available) {
       notify(portCheck.reason || `Port ${parsedPort} is occupied`, 'error');
       return;
@@ -204,7 +254,12 @@ export function ServerConfigView({
           <div className="flex items-center gap-1 rounded-lg border border-[#2c313c] bg-[#1e2129] p-1">
             <button
               type="button"
-              onClick={() => setMode('form')}
+              onClick={() => {
+                if (mode === 'raw') {
+                  setProps(parsePropertiesClient(raw));
+                  setMode('form');
+                }
+              }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                 mode === 'form' ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-slate-200'
               }`}
@@ -213,7 +268,12 @@ export function ServerConfigView({
             </button>
             <button
               type="button"
-              onClick={() => setMode('raw')}
+              onClick={() => {
+                if (mode === 'form') {
+                  setRaw(updatePropertiesClient(raw, props));
+                  setMode('raw');
+                }
+              }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                 mode === 'raw' ? 'bg-[#2c313c] text-white' : 'text-slate-400 hover:text-slate-200'
               }`}

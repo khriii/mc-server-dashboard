@@ -449,6 +449,28 @@ export function deleteServerRow(id: string): boolean {
   return res.changes > 0;
 }
 
+export function pruneDeletedServerFromUsers(serverId: string): string[] {
+  const rows = db
+    .prepare("SELECT id, allowed_server_ids_json FROM users WHERE role != 'admin' AND allowed_server_ids_json IS NOT NULL")
+    .all() as Array<{id: string; allowed_server_ids_json: string}>;
+  const affected: string[] = [];
+  const updateStmt = db.prepare('UPDATE users SET allowed_server_ids_json = ? WHERE id = ?');
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.allowed_server_ids_json) as unknown;
+      if (!Array.isArray(parsed)) continue;
+      const filtered = parsed.filter((id): id is string => typeof id === 'string' && id !== serverId);
+      if (filtered.length !== parsed.length) {
+        updateStmt.run(JSON.stringify(filtered), row.id);
+        affected.push(row.id);
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  return affected;
+}
+
 export function getAllocatedMemoryMb(excludeServerId?: string): number {
   const row = excludeServerId
     ? (db.prepare('SELECT COALESCE(SUM(memory_mb), 0) as total FROM servers WHERE id != ?').get(excludeServerId) as {total: number})

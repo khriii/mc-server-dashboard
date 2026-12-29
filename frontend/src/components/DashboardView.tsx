@@ -86,7 +86,9 @@ export function DashboardView({
 
   const filteredServers = servers.filter((srv) => {
     if (filter === 'online') return srv.metrics.status === 'online' || srv.metrics.status === 'starting';
-    if (filter === 'offline') return srv.metrics.status === 'offline' || srv.metrics.status === 'error';
+    if (filter === 'offline') {
+      return srv.metrics.status === 'offline' || srv.metrics.status === 'stopping' || srv.metrics.status === 'error';
+    }
     return true;
   });
 

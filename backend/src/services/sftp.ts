@@ -22,40 +22,48 @@ function getMountsFilePath(): string {
   return path.join(path.dirname(config.sftpUsersFile), 'mounts.conf');
 }
 
+let sftpSyncChain: Promise<void> = Promise.resolve();
+
+function writeFileAtomicSync(targetPath: string, content: string): void {
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmpPath, content, {encoding: 'utf8', mode: 0o600});
+  fs.renameSync(tmpPath, targetPath);
+}
+
 /**
  * Syncs SFTP users into users.conf and mounts.conf read by mc-sftp (atmoz/sftp).
  * - users.conf format: username:password:1000:1000:data (chroot /home/<user> stays root-owned)
  * - mounts.conf format: username:<serverId> (bind-mounts /mnt/servers/<serverId> -> /home/<user>/data)
  */
 export async function syncSftpUsersFile(runtime: ContainerRuntime, restart = true): Promise<void> {
-  const servers = listServers();
-  const sftpDir = path.dirname(config.sftpUsersFile);
-  fs.mkdirSync(sftpDir, {recursive: true});
+  const run = async () => {
+    const servers = listServers();
+    const sftpDir = path.dirname(config.sftpUsersFile);
+    fs.mkdirSync(sftpDir, {recursive: true});
 
-  const userLines: string[] = [];
-  const mountLines: string[] = [];
+    const userLines: string[] = [];
+    const mountLines: string[] = [];
 
-  for (const srv of servers) {
-    const safeUser = srv.sftpUser.replace(/[^a-zA-Z0-9_-]/g, '');
-    const safePass = srv.sftpPassword.replace(/[:\r\n]/g, '');
-    const safeDir = srv.id.replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!safeUser || !safePass || !safeDir) continue;
-    userLines.push(`${safeUser}:${safePass}:1000:1000:data`);
-    mountLines.push(`${safeUser}:${safeDir}`);
-  }
+    for (const srv of servers) {
+      const safeUser = srv.sftpUser.replace(/[^a-zA-Z0-9_-]/g, '');
+      const safePass = srv.sftpPassword.replace(/[:\r\n]/g, '');
+      const safeDir = srv.id.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!safeUser || !safePass || !safeDir) continue;
+      userLines.push(`${safeUser}:${safePass}:1000:1000:data`);
+      mountLines.push(`${safeUser}:${safeDir}`);
+    }
 
-  fs.writeFileSync(config.sftpUsersFile, `${userLines.join('\n')}${userLines.length > 0 ? '\n' : ''}`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  fs.writeFileSync(getMountsFilePath(), `${mountLines.join('\n')}${mountLines.length > 0 ? '\n' : ''}`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
+    writeFileAtomicSync(config.sftpUsersFile, `${userLines.join('\n')}${userLines.length > 0 ? '\n' : ''}`);
+    writeFileAtomicSync(getMountsFilePath(), `${mountLines.join('\n')}${mountLines.length > 0 ? '\n' : ''}`);
 
-  if (restart && !runtime.isDemo) {
-    await runtime.restartSftpContainer();
-  }
+    if (restart && !runtime.isDemo) {
+      await runtime.restartSftpContainer();
+    }
+  };
+
+  const pending = sftpSyncChain.then(run, run);
+  sftpSyncChain = pending.catch(() => {});
+  return pending;
 }
 
 export function isUserSyncedInSftp(username: string): boolean {

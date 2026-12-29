@@ -440,3 +440,21 @@ export async function getMinecraftVersions(type: ServerType): Promise<{versions:
   cache.set(type, {versions, fetchedAt: Date.now(), source});
   return {versions, source};
 }
+
+export async function resolveJavaForServer(
+  type: ServerType,
+  version: string
+): Promise<{javaTag: string; javaLabel: string}> {
+  if (type === 'PAPER') {
+    try {
+      const {versions} = await getMinecraftVersions(type);
+      const match = versions.find((v) => v.id === version);
+      if (match?.javaTag && match?.javaLabel) {
+        return {javaTag: match.javaTag, javaLabel: match.javaLabel};
+      }
+    } catch {
+      // fall through to heuristic detection
+    }
+  }
+  return detectJavaRuntime(version);
+}

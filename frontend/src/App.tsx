@@ -105,8 +105,8 @@ export function App() {
     };
   }, [serverMenuOpen]);
 
-  const checkSession = useCallback(async () => {
-    setAuthChecking(true);
+  const checkSession = useCallback(async (silent = false) => {
+    if (!silent) setAuthChecking(true);
     try {
       const res = await apiRequest<{
         authenticated: boolean;
@@ -122,9 +122,9 @@ export function App() {
       setDockerError(res.dockerError);
       setUser(res.authenticated ? res.user : null);
     } catch {
-      setUser(null);
+      if (!silent) setUser(null);
     } finally {
-      setAuthChecking(false);
+      if (!silent) setAuthChecking(false);
     }
   }, []);
 
@@ -160,14 +160,26 @@ export function App() {
     }
   }, [user, notify]);
 
-  useEffect(() => {
-    if (!user) return;
-    void fetchAll();
-  }, [user, fetchAll]);
+  const userId = user?.id ?? null;
+  const checkSessionRef = useRef(checkSession);
+  const fetchAllRef = useRef(fetchAll);
 
-  // Real-time Socket.IO connection
   useEffect(() => {
-    if (!user) return;
+    checkSessionRef.current = checkSession;
+  }, [checkSession]);
+
+  useEffect(() => {
+    fetchAllRef.current = fetchAll;
+  }, [fetchAll]);
+
+  useEffect(() => {
+    if (!userId) return;
+    void fetchAllRef.current();
+  }, [userId]);
+
+  // Real-time Socket.IO connection (stable across user profile/permission refreshes)
+  useEffect(() => {
+    if (!userId) return;
     const sock = io({
       path: '/socket.io',
       withCredentials: true,
@@ -198,15 +210,15 @@ export function App() {
     });
 
     sock.on('auth:refresh', () => {
-      void checkSession();
-      void fetchAll();
+      void checkSessionRef.current(true);
+      void fetchAllRef.current();
     });
 
     return () => {
       sock.disconnect();
       setSocket(null);
     };
-  }, [user, checkSession, fetchAll]);
+  }, [userId]);
 
   const canCreateServer = hasPermission(user, 'servers.create');
   const canDeleteServer = hasPermission(user, 'servers.delete');
@@ -681,6 +693,10 @@ export function App() {
                 canCreate={canCreateBackups}
                 canRestore={canRestoreBackups}
                 canDelete={canDeleteBackups}
+                onServerUpdated={(updated) => {
+                  setServers((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+                  void fetchAll();
+                }}
               />
             )}
 

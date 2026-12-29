@@ -25,6 +25,7 @@ import {
   listUsers,
   mapUser,
   needsInitialSetup,
+  pruneDeletedServerFromUsers,
   updateServer,
   updateUserAccess,
   updateUserPassword,
@@ -49,7 +50,7 @@ import {
 import {checkPortAvailability, findNextFreePort} from '../services/ports.js';
 import {buildHostResources, type ContainerRuntime} from '../services/runtime.js';
 import {getSftpConnectionInfo, regenerateSftpPassword, syncSftpUsersFile} from '../services/sftp.js';
-import {getLoaderVersions, getMinecraftVersions} from '../services/versions.js';
+import {getLoaderVersions, getMinecraftVersions, resolveJavaForServer} from '../services/versions.js';
 import {
   canAccessServer,
   hasPermission,
@@ -60,7 +61,6 @@ import {
 } from '../types.js';
 import {DEFAULT_SERVER_PROPERTIES, parseProperties, updateProperties} from '../utils/properties.js';
 import {
-  detectJavaRuntime,
   generateSecret,
   parseServerType,
   resolveSafePath,
@@ -81,6 +81,33 @@ const upload = multer({
 
 const MANAGED_PROPERTY_KEYS = new Set(['server-port', 'rcon.port', 'rcon.password', 'enable-rcon']);
 const MODPACK_TTL_MS = 30 * 60 * 1000;
+
+function isRootServerProperties(dataDir: string, fullPath: string): boolean {
+  return path.resolve(fullPath) === path.resolve(dataDir, 'server.properties');
+}
+
+function redactServerProperties(raw: string): string {
+  return raw.replace(/^(\s*rcon\.password\s*=).*$/gm, '$1[managed-by-panel]');
+}
+
+function enforceManagedServerProperties(server: ServerRecord): void {
+  const propsPath = resolveSafePath(server.dataDir, 'server.properties');
+  if (!fs.existsSync(propsPath) || fs.statSync(propsPath).isDirectory()) return;
+  const raw = fs.readFileSync(propsPath, 'utf8');
+  const nextRaw = updateProperties(raw, {
+    'server-port': 25565,
+    'enable-rcon': true,
+    'rcon.port': 25575,
+    'rcon.password': server.rconPassword,
+  });
+  if (nextRaw !== raw) {
+    fs.writeFileSync(propsPath, nextRaw, 'utf8');
+  }
+  const props = parseProperties(nextRaw);
+  if (typeof props.motd === 'string' && props.motd !== server.motd) {
+    updateServer(server.id, {motd: props.motd});
+  }
+}
 
 // Track temporary modpack zip uploads by token and auto-expire stale files
 const modpackStaging = new Map<string, {filepath: string; originalName: string; name: string | null; createdAt: number}>();
@@ -436,7 +463,7 @@ export function createApiRouter(
         metrics: await runtime.getServerMetrics(srv),
       }))
     );
-    const host = await buildHostResources(runtime, withMetrics);
+    const host = await buildHostResources(runtime, withMetrics, getAllocatedMemoryMb());
     res.json(isAdmin ? host : {...host, dataDir: '/data'});
   });
 
@@ -506,6 +533,16 @@ export function createApiRouter(
       await fs.promises.unlink(req.file.path).catch(() => {});
       res.status(400).json({error: `Could not read modpack archive: ${(err as Error).message}`});
     }
+  });
+
+  router.delete('/servers/import-modpack/:token', requirePermission('servers.create'), async (req, res) => {
+    const token = getParam(req.params.token).trim();
+    const staged = modpackStaging.get(token);
+    if (staged) {
+      modpackStaging.delete(token);
+      await fs.promises.unlink(staged.filepath).catch(() => {});
+    }
+    res.json({ok: true});
   });
 
   /* ---- SERVERS CRUD ---- */
@@ -590,8 +627,25 @@ export function createApiRouter(
     const shortId = crypto.randomBytes(4).toString('hex');
     const serverId = `srv-${shortId}`;
     const dataDir = path.join(config.dataDir, serverId);
-    const java = detectJavaRuntime(parsed.data.version);
+    const java = await resolveJavaForServer(parsed.data.type, parsed.data.version);
     const now = new Date().toISOString();
+    const dataDirExisted = fs.existsSync(dataDir);
+
+    const cleanupFailedCreate = async (srv?: ServerRecord) => {
+      if (srv?.containerId) {
+        await runtime.removeServer(srv).catch(() => {});
+      }
+      if (!dataDirExisted) {
+        try {
+          const safeDir = resolveSafePath(config.dataDir, serverId);
+          if (safeDir !== path.resolve(config.dataDir) && fs.existsSync(safeDir)) {
+            await fs.promises.rm(safeDir, {recursive: true, force: true});
+          }
+        } catch {
+          // best effort
+        }
+      }
+    };
 
     let modpackName: string | null = null;
     if (parsed.data.importToken) {
@@ -605,6 +659,7 @@ export function createApiRouter(
         await extractZipSafely(staged.filepath, dataDir, {stripSingleTopFolder: true});
         modpackName = staged.name || staged.originalName;
       } catch (err) {
+        await cleanupFailedCreate();
         res.status(400).json({error: `Failed to extract modpack: ${(err as Error).message}`});
         return;
       } finally {
@@ -640,17 +695,22 @@ export function createApiRouter(
       updatedAt: now,
     };
 
+    let inserted = false;
     try {
       await runtime.ensureServerFiles(newServer);
       const containerId = await runtime.createContainer(newServer, parsed.data.launchNow);
       newServer.containerId = containerId;
       insertServer(newServer);
+      inserted = true;
       await syncSftpUsersFile(runtime);
 
       const metrics = await runtime.getServerMetrics(newServer);
       emitStatus(newServer.id, metrics.status);
       res.status(201).json({server: toServerSummary(newServer, metrics, req.user?.role === 'admin')});
     } catch (err) {
+      if (!inserted) {
+        await cleanupFailedCreate(newServer);
+      }
       res.status(500).json({error: `Failed to create server container: ${(err as Error).message}`});
     }
   });
@@ -680,7 +740,7 @@ export function createApiRouter(
       try {
         const raw = fs.existsSync(propsPath)
           ? fs.readFileSync(propsPath, 'utf8')
-          : DEFAULT_SERVER_PROPERTIES(parsed.data.motd, 25565);
+          : DEFAULT_SERVER_PROPERTIES(parsed.data.motd, 25565, server.rconPassword);
         fs.writeFileSync(propsPath, updateProperties(raw, {motd: parsed.data.motd}), 'utf8');
       } catch {
         // ignore write failure if dir missing
@@ -727,23 +787,29 @@ export function createApiRouter(
     const currentMetrics = await runtime.getServerMetrics(server);
     const wasRunning = currentMetrics.status === 'online' || currentMetrics.status === 'starting';
 
-    const java = detectJavaRuntime(server.version);
-    const updated = updateServer(server.id, {
+    const java = await resolveJavaForServer(server.type, server.version);
+    const candidate: ServerRecord = {
+      ...server,
       memoryMb: parsed.data.memoryMb,
       cpuCores: parsed.data.cpuCores,
       port: parsed.data.port,
       restartPolicy: parsed.data.restartPolicy ?? server.restartPolicy,
       javaTag: java.javaTag,
       javaLabel: java.javaLabel,
-    });
-    if (!updated) {
-      res.status(404).json({error: 'Server not found'});
-      return;
-    }
+    };
 
     try {
-      const newContainerId = await runtime.recreateContainer(updated, wasRunning);
-      const saved = updateServer(updated.id, {containerId: newContainerId}) || updated;
+      const newContainerId = await runtime.recreateContainer(candidate, wasRunning);
+      const saved =
+        updateServer(server.id, {
+          memoryMb: candidate.memoryMb,
+          cpuCores: candidate.cpuCores,
+          port: candidate.port,
+          restartPolicy: candidate.restartPolicy,
+          javaTag: candidate.javaTag,
+          javaLabel: candidate.javaLabel,
+          containerId: newContainerId,
+        }) || {...candidate, containerId: newContainerId};
       const metrics = await runtime.getServerMetrics(saved);
       res.json({
         server: toServerSummary(saved, metrics, req.user?.role === 'admin'),
@@ -761,6 +827,10 @@ export function createApiRouter(
     try {
       await runtime.removeServer(server);
       deleteServerRow(server.id);
+      const affectedUserIds = pruneDeletedServerFromUsers(server.id);
+      for (const uid of affectedUserIds) {
+        onUserAccessChanged?.(uid, false);
+      }
       await syncSftpUsersFile(runtime);
       if (removeData) {
         const safeDataDir = resolveSafePath(config.dataDir, server.id);
@@ -858,7 +928,7 @@ export function createApiRouter(
       : DEFAULT_SERVER_PROPERTIES(server.motd, 25565, server.rconPassword);
     const sanitizedProps = parseProperties(raw);
     delete sanitizedProps['rcon.password'];
-    const redactedRaw = raw.replace(/^(rcon\.password\s*=).*$/m, '$1[managed-by-panel]');
+    const redactedRaw = redactServerProperties(raw);
     res.json({raw: redactedRaw, properties: sanitizedProps});
   });
 
@@ -919,7 +989,7 @@ export function createApiRouter(
 
     const sanitizedProps = {...parsedProps};
     delete sanitizedProps['rcon.password'];
-    const redactedRaw = nextRaw.replace(/^(rcon\.password\s*=).*$/m, '$1[managed-by-panel]');
+    const redactedRaw = redactServerProperties(nextRaw);
     res.json({ok: true, restarted, raw: redactedRaw, properties: sanitizedProps});
   });
 
@@ -952,7 +1022,10 @@ export function createApiRouter(
         res.status(400).json({error: 'File is too large for inline editor (max 2 MB)'});
         return;
       }
-      const content = fs.readFileSync(fullPath, 'utf8');
+      const rawContent = fs.readFileSync(fullPath, 'utf8');
+      const content = isRootServerProperties(server.dataDir, fullPath)
+        ? redactServerProperties(rawContent)
+        : rawContent;
       res.json({path: rel, content, size: stat.size});
     } catch (err) {
       res.status(400).json({error: (err as Error).message});
@@ -968,7 +1041,7 @@ export function createApiRouter(
         res.status(400).json({error: 'File path is required'});
         return;
       }
-      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      const rawContent = typeof req.body?.content === 'string' ? req.body.content : '';
       const fullPath = resolveSafePath(server.dataDir, rel);
       if (fullPath === path.resolve(server.dataDir)) {
         res.status(400).json({error: 'Invalid file path'});
@@ -980,10 +1053,21 @@ export function createApiRouter(
       }
       fs.mkdirSync(path.dirname(fullPath), {recursive: true});
       const safeWritePath = resolveSafePath(server.dataDir, rel);
-      fs.writeFileSync(safeWritePath, content, 'utf8');
-      if (path.basename(safeWritePath) === 'server.properties') {
-        const props = parseProperties(content);
-        if (props.motd) updateServer(server.id, {motd: props.motd});
+      const isServerProps = isRootServerProperties(server.dataDir, safeWritePath);
+      const contentToWrite = isServerProps
+        ? updateProperties(rawContent, {
+            'server-port': 25565,
+            'enable-rcon': true,
+            'rcon.port': 25575,
+            'rcon.password': server.rconPassword,
+          })
+        : rawContent;
+      fs.writeFileSync(safeWritePath, contentToWrite, 'utf8');
+      if (isServerProps) {
+        const props = parseProperties(contentToWrite);
+        if (typeof props.motd === 'string' && props.motd !== server.motd) {
+          updateServer(server.id, {motd: props.motd});
+        }
       }
       const stat = fs.statSync(safeWritePath);
       res.json({ok: true, path: rel, size: stat.size, modifiedAt: stat.mtime.toISOString()});
@@ -1003,6 +1087,13 @@ export function createApiRouter(
         return;
       }
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (isRootServerProperties(server.dataDir, fullPath)) {
+        const redacted = redactServerProperties(fs.readFileSync(fullPath, 'utf8'));
+        res.setHeader('Content-Disposition', 'attachment; filename="server.properties"');
+        res.type('text/plain; charset=utf-8');
+        res.send(redacted);
+        return;
+      }
       res.download(fullPath, sanitizeFilename(path.basename(fullPath)));
     } catch (err) {
       res.status(400).json({error: (err as Error).message});
@@ -1106,6 +1197,9 @@ export function createApiRouter(
         const dest = resolveSafePath(targetDir, safeRel);
         await fs.promises.mkdir(path.dirname(dest), {recursive: true});
         await moveUploadedFile(file.path, dest);
+        if (isRootServerProperties(server.dataDir, dest)) {
+          enforceManagedServerProperties(server);
+        }
         saved.push(safeRel);
       }
       res.json({ok: true, files: saved, directories: createdDirs});
@@ -1143,6 +1237,9 @@ export function createApiRouter(
       }
       const dest = resolveSafePath(path.dirname(source), newName);
       fs.renameSync(source, dest);
+      if (isRootServerProperties(server.dataDir, dest)) {
+        enforceManagedServerProperties(server);
+      }
       res.json({ok: true});
     } catch (err) {
       res.status(400).json({error: (err as Error).message});
@@ -1161,6 +1258,9 @@ export function createApiRouter(
       }
       const destDir = path.dirname(zipPath);
       const count = await extractZipSafely(zipPath, destDir);
+      if (path.resolve(destDir) === path.resolve(server.dataDir)) {
+        enforceManagedServerProperties(server);
+      }
       res.json({ok: true, extractedFiles: count});
     } catch (err) {
       res.status(400).json({error: (err as Error).message});

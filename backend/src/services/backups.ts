@@ -12,10 +12,35 @@ import {
 } from '../db.js';
 import type {BackupRecord, ServerRecord} from '../types.js';
 import {resolveSafePath} from '../utils/security.js';
-import {clearDirectoryContents, createZipBackup, extractZipSafely} from './files.js';
+import {createZipBackup, extractZipSafely} from './files.js';
 import type {ContainerRuntime} from './runtime.js';
 
 const activeBackupJobs = new Set<string>();
+
+function moveDirectoryEntries(srcDir: string, destDir: string): string[] {
+  fs.mkdirSync(destDir, {recursive: true});
+  const entries = fs.readdirSync(srcDir);
+  const moved: string[] = [];
+  for (const name of entries) {
+    const from = path.join(srcDir, name);
+    const to = path.join(destDir, name);
+    try {
+      fs.renameSync(from, to);
+      moved.push(name);
+    } catch (err) {
+      // Roll back entries already moved during this batch
+      for (const prev of moved) {
+        try {
+          fs.renameSync(path.join(destDir, prev), path.join(srcDir, prev));
+        } catch {
+          // best effort
+        }
+      }
+      throw err;
+    }
+  }
+  return moved;
+}
 
 export function pruneOldBackups(serverId: string, maxBackups: number): number {
   if (!Number.isFinite(maxBackups) || maxBackups <= 0) return 0;
@@ -112,24 +137,82 @@ export async function restoreServerBackup(
   }
 
   activeBackupJobs.add(server.id);
+  const dataDir = path.resolve(server.dataDir);
+  const parentDir = path.dirname(dataDir);
+  const jobTag = crypto.randomUUID().slice(0, 8);
+  const stagingDir = path.join(parentDir, `.${server.id}.restore-tmp-${jobTag}`);
+  const rollbackDir = path.join(parentDir, `.${server.id}.rollback-${jobTag}`);
+
+  let stoppedServer = false;
+  let wasRunning = false;
+
   try {
+    // 1. Extract and validate the archive into a sibling staging folder BEFORE stopping or wiping live data
+    fs.mkdirSync(dataDir, {recursive: true});
+    fs.mkdirSync(stagingDir, {recursive: true});
+    await extractZipSafely(fullPath, stagingDir);
+
+    // 2. Stop the live server only after the backup archive has been verified and extracted cleanly
     const metrics = await runtime.getServerMetrics(server);
-    const wasRunning = metrics.status === 'online' || metrics.status === 'starting';
+    wasRunning = metrics.status === 'online' || metrics.status === 'starting';
 
     if (wasRunning) {
       await runtime.stopServer(server);
+      stoppedServer = true;
     }
 
-    clearDirectoryContents(server.dataDir);
-    await extractZipSafely(fullPath, server.dataDir);
-    await runtime.ensureServerFiles(server);
+    // 3. Swap contents inside dataDir (preserves the bind-mount directory inode for Docker) with full rollback
+    const movedOld = moveDirectoryEntries(dataDir, rollbackDir);
+    let movedNew: string[] = [];
+    try {
+      movedNew = moveDirectoryEntries(stagingDir, dataDir);
+      await runtime.ensureServerFiles(server);
+    } catch (swapErr) {
+      // Remove any newly placed entries and restore the original server contents
+      for (const name of movedNew) {
+        try {
+          fs.rmSync(path.join(dataDir, name), {recursive: true, force: true});
+        } catch {
+          // best effort
+        }
+      }
+      for (const name of movedOld) {
+        try {
+          fs.renameSync(path.join(rollbackDir, name), path.join(dataDir, name));
+        } catch {
+          // best effort
+        }
+      }
+      throw swapErr;
+    }
 
+    // 4. Restart server if it was running before the restore
     if (wasRunning) {
       await runtime.startServer(server);
+      stoppedServer = false;
     }
 
     return {restarted: wasRunning};
+  } catch (err) {
+    if (stoppedServer && wasRunning) {
+      try {
+        await runtime.startServer(server);
+      } catch {
+        // best effort recovery
+      }
+    }
+    throw err;
   } finally {
+    try {
+      fs.rmSync(stagingDir, {recursive: true, force: true});
+    } catch {
+      // best effort cleanup
+    }
+    try {
+      fs.rmSync(rollbackDir, {recursive: true, force: true});
+    } catch {
+      // best effort cleanup
+    }
     activeBackupJobs.delete(server.id);
   }
 }

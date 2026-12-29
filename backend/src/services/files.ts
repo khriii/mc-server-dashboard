@@ -500,13 +500,13 @@ export interface CreateBackupOptions {
   excludeLogs?: boolean;
 }
 
-function appendDirectoryToArchive(
+async function appendDirectoryToArchive(
   archive: ZipArchive,
   baseDir: string,
   currentDir: string,
   options: CreateBackupOptions
-): void {
-  const entries = fs.readdirSync(currentDir, {withFileTypes: true});
+): Promise<void> {
+  const entries = await fs.promises.readdir(currentDir, {withFileTypes: true});
   for (const entry of entries) {
     const fullPath = path.join(currentDir, entry.name);
     const relPath = path.relative(baseDir, fullPath).replace(/\\/g, '/');
@@ -514,7 +514,7 @@ function appendDirectoryToArchive(
       continue;
     }
     if (entry.isDirectory()) {
-      appendDirectoryToArchive(archive, baseDir, fullPath, options);
+      await appendDirectoryToArchive(archive, baseDir, fullPath, options);
     } else if (entry.isFile()) {
       archive.file(fullPath, {name: relPath});
     }
@@ -544,22 +544,34 @@ export async function createZipBackup(
   fs.mkdirSync(serverBackupDir, {recursive: true});
   const filepath = resolveSafePath(serverBackupDir, filename);
 
-  await new Promise<void>((resolve, reject) => {
-    const output = fs.createWriteStream(filepath);
-    const archive = new ZipArchive({zlib: {level: 6}});
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const output = fs.createWriteStream(filepath);
+      const archive = new ZipArchive({zlib: {level: 6}});
 
-    output.on('close', () => resolve());
-    output.on('error', (err) => reject(err));
-    archive.on('error', (err: Error) => reject(err));
+      output.on('close', () => resolve());
+      output.on('error', (err) => reject(err));
+      archive.on('error', (err: Error) => reject(err));
 
-    archive.pipe(output);
-    if (options.excludeLogs) {
-      appendDirectoryToArchive(archive, sourceDir, sourceDir, options);
-    } else {
-      archive.directory(sourceDir, false);
-    }
-    archive.finalize().catch(reject);
-  });
+      archive.pipe(output);
+      void (async () => {
+        try {
+          if (options.excludeLogs) {
+            await appendDirectoryToArchive(archive, sourceDir, sourceDir, options);
+          } else {
+            archive.directory(sourceDir, false);
+          }
+          await archive.finalize();
+        } catch (err) {
+          output.destroy();
+          reject(err);
+        }
+      })();
+    });
+  } catch (err) {
+    await fs.promises.unlink(filepath).catch(() => {});
+    throw err;
+  }
 
   const stat = fs.statSync(filepath);
   return {filepath, sizeBytes: stat.size};
