@@ -145,6 +145,8 @@ export class DockerRuntime implements ContainerRuntime {
   private playerCache = new Map<string, {online: number; max: number; checkedAt: number}>();
   private diskCache = new Map<string, {bytes: number; checkedAt: number}>();
   private stoppingServers = new Set<string>();
+  private rconBackoffUntil = new Map<string, number>();
+  private rconCommandInFlight = new Set<string>();
 
   constructor() {
     this.docker = new Docker({socketPath: config.dockerSocket});
@@ -221,23 +223,16 @@ export class DockerRuntime implements ContainerRuntime {
     } else {
       const raw = fs.readFileSync(propsPath, 'utf8');
       const props = parseProperties(raw);
-      if (
-        props['server-port'] !== '25565' ||
-        props['enable-rcon'] !== 'true' ||
-        props['rcon.port'] !== '25575' ||
-        !props['rcon.password'] ||
-        props['rcon.password'] !== server.rconPassword
-      ) {
-        fs.writeFileSync(
-          propsPath,
-          updateProperties(raw, {
-            'server-port': '25565',
-            'enable-rcon': 'true',
-            'rcon.port': '25575',
-            'rcon.password': server.rconPassword,
-          }),
-          'utf8'
-        );
+      const effectivePassword = server.rconPassword || props['rcon.password'] || '';
+      const updates: Record<string, string> = {};
+      if (props['server-port'] !== '25565') updates['server-port'] = '25565';
+      if (props['enable-rcon'] !== 'true') updates['enable-rcon'] = 'true';
+      if (props['rcon.port'] !== '25575') updates['rcon.port'] = '25575';
+      if (effectivePassword && props['rcon.password'] !== effectivePassword) {
+        updates['rcon.password'] = effectivePassword;
+      }
+      if (Object.keys(updates).length > 0) {
+        fs.writeFileSync(propsPath, updateProperties(raw, updates), 'utf8');
       }
     }
     const eulaPath = path.join(server.dataDir, 'eula.txt');
@@ -290,6 +285,7 @@ export class DockerRuntime implements ContainerRuntime {
       'STOP_DURATION=30',
       'SERVER_PORT=25565',
       'OVERRIDE_SERVER_PROPERTIES=false',
+      'CREATE_CONSOLE_IN_PIPE=true',
       'TZ=UTC',
     ];
 
@@ -439,6 +435,7 @@ export class DockerRuntime implements ContainerRuntime {
       return;
     }
     await this.ensureServerFiles(server);
+    this.rconBackoffUntil.delete(server.id);
     this.emitter.emit('status', server.id, 'starting');
     this.emitSystemLog(server.id, `[McServerDashboard] Starting container ${server.containerName}...`);
     await container.start();
@@ -506,6 +503,7 @@ export class DockerRuntime implements ContainerRuntime {
       throw killError;
     }
     this.playerCache.delete(server.id);
+    this.rconBackoffUntil.delete(server.id);
     this.emitter.emit('status', server.id, 'offline');
     this.emitSystemLog(server.id, '[McServerDashboard] Container terminated.');
   }
@@ -531,13 +529,92 @@ export class DockerRuntime implements ContainerRuntime {
   }
 
   async removeServer(server: ServerRecord): Promise<void> {
+    this.rconBackoffUntil.delete(server.id);
+    this.playerCache.delete(server.id);
     await this.removeContainerOnly(server);
+  }
+
+  private getEffectiveRconTarget(server: ServerRecord): {host: string; port: string; password: string} {
+    let host = '127.0.0.1';
+    let port = '25575';
+    let password = server.rconPassword;
+    try {
+      const propsPath = path.join(server.dataDir, 'server.properties');
+      if (fs.existsSync(propsPath)) {
+        const props = parseProperties(fs.readFileSync(propsPath, 'utf8'));
+        const rawIp = (props['server-ip'] || '').trim();
+        if (rawIp && rawIp !== '0.0.0.0' && rawIp !== '::') {
+          host = rawIp;
+        }
+        const rawPort = Number.parseInt(props['rcon.port'] || '', 10);
+        if (Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535) {
+          port = String(rawPort);
+        }
+        if (!password && props['rcon.password']) {
+          password = props['rcon.password'];
+        }
+      }
+    } catch {
+      // fall back to DB/default target
+    }
+    return {host, port, password};
+  }
+
+  private async runDockerExec(
+    container: Docker.Container,
+    cmd: string[],
+    timeoutMs: number
+  ): Promise<{outText: string; errText: string; exitCode: number | null; timedOut: boolean}> {
+    const exec = await container.exec({
+      Cmd: cmd,
+      AttachStdout: true,
+      AttachStderr: true,
+    });
+    const stream = await exec.start({hijack: false, stdin: false});
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
+    stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
+    this.docker.modem.demuxStream(stream, stdout, stderr);
+
+    let timedOut = false;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        (stream as {destroy?: () => void}).destroy?.();
+        finish();
+      }, timeoutMs);
+      stream.on('end', finish);
+      stream.on('close', finish);
+      stream.on('error', finish);
+    });
+
+    const info = timedOut ? null : await exec.inspect().catch(() => null);
+    return {
+      outText: stripAnsi(Buffer.concat(outChunks).toString('utf8')).replace(/\r/g, '').trim(),
+      errText: stripAnsi(Buffer.concat(errChunks).toString('utf8')).replace(/\r/g, '').trim(),
+      exitCode: typeof info?.ExitCode === 'number' ? info.ExitCode : null,
+      timedOut,
+    };
   }
 
   async executeCommand(server: ServerRecord, command: string, silent = false): Promise<string> {
     if (this.stoppingServers.has(server.id)) {
       if (silent) return '';
       throw new Error('Server is currently stopping.');
+    }
+    if (silent) {
+      if (this.rconCommandInFlight.has(server.id)) return '';
+      if (Date.now() < (this.rconBackoffUntil.get(server.id) ?? 0)) return '';
     }
     const container = await this.getContainer(server);
     if (!container) {
@@ -564,50 +641,108 @@ export class DockerRuntime implements ContainerRuntime {
 
     if (!silent) {
       this.emitSystemLog(server.id, `[McServerDashboard] > /${command}`);
+      this.rconCommandInFlight.add(server.id);
     }
 
-    const exec = await container.exec({
-      Cmd: ['rcon-cli', '--host', '127.0.0.1', '--port', '25575', '--password', server.rconPassword, command],
-      AttachStdout: true,
-      AttachStderr: true,
-    });
-    const stream = await exec.start({hijack: false, stdin: false});
-    const outChunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
-    stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
-    this.docker.modem.demuxStream(stream, stdout, stderr);
+    try {
+      const {host, port, password} = this.getEffectiveRconTarget(server);
+      const rconCmd = ['rcon-cli', '--host', host, '--port', port, '--password', password, command];
+      const timeoutMs = silent ? 4000 : 8000;
 
-    await new Promise<void>((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(finish, 4500);
-      stream.on('end', finish);
-      stream.on('close', finish);
-      stream.on('error', finish);
-    });
+      if (!password) {
+        if (silent) return '';
+        const pipeFallback = await this.runDockerExec(
+          container,
+          ['sh', '-c', 'pipe="${CONSOLE_IN_PIPE:-/tmp/minecraft-console-in}"; test -p "$pipe" && exec mc-send-to-console "$1"', '--', command],
+          5000
+        );
+        if (pipeFallback.exitCode === 0) {
+          this.emitSystemLog(server.id, '[McServerDashboard] RCON password missing — command sent directly to server console.');
+          return 'Command sent directly to server console.';
+        }
+        const msg = 'RCON password is missing. Restart the server (or recreate the container in Server Config) to re-enable RCON.';
+        this.emitSystemLog(server.id, `[McServerDashboard] ${msg}`);
+        return msg;
+      }
 
-    const outText = stripAnsi(Buffer.concat(outChunks).toString('utf8')).replace(/\r/g, '').trim();
-    const errText = stripAnsi(Buffer.concat(errChunks).toString('utf8')).replace(/\r/g, '').trim();
-    const clean = outText || errText;
+      let result = await this.runDockerExec(container, rconCmd, timeoutMs);
+      let combined = result.outText || result.errText;
+      const isTransient = (text: string, timedOut: boolean) =>
+        timedOut || /connection refused|i\/o timeout|connection reset|EOF/i.test(text);
+      const isRefused = (text: string) => /connection refused/i.test(text);
 
-    if (!silent && !this.stoppingServers.has(server.id)) {
-      if (clean) {
-        for (const line of clean.split('\n')) {
-          if (line.trim()) {
-            this.emitSystemLog(server.id, `[RCON] ${line.trimEnd()}`);
-          }
+      // Retry once briefly on transient connection errors/timeouts (e.g. heavy Forge GC pauses)
+      if (
+        !silent &&
+        !this.stoppingServers.has(server.id) &&
+        (result.exitCode !== 0 || result.timedOut) &&
+        isTransient(combined, result.timedOut)
+      ) {
+        await new Promise((r) => setTimeout(r, 600));
+        if (!this.stoppingServers.has(server.id)) {
+          result = await this.runDockerExec(container, rconCmd, timeoutMs);
+          combined = result.outText || result.errText;
         }
       }
+
+      if (silent) {
+        if ((result.exitCode !== 0 && isRefused(combined)) || result.timedOut) {
+          this.rconBackoffUntil.set(server.id, Date.now() + 45_000);
+          return '';
+        }
+        if (result.exitCode === 0) {
+          this.rconBackoffUntil.delete(server.id);
+        }
+        return combined;
+      }
+
+      if (result.exitCode !== 0 && isRefused(combined) && !this.stoppingServers.has(server.id)) {
+        // Fallback to direct stdin pipe when RCON isn't listening (e.g. modpack booted without RCON)
+        const pipeFallback = await this.runDockerExec(
+          container,
+          ['sh', '-c', 'pipe="${CONSOLE_IN_PIPE:-/tmp/minecraft-console-in}"; test -p "$pipe" && exec mc-send-to-console "$1"', '--', command],
+          5000
+        );
+        if (pipeFallback.exitCode === 0) {
+          this.rconBackoffUntil.set(server.id, Date.now() + 45_000);
+          this.emitSystemLog(server.id, '[McServerDashboard] RCON unavailable — command sent directly to server console.');
+          return 'Command sent directly to server console (RCON unavailable).';
+        }
+
+        this.rconBackoffUntil.set(server.id, Date.now() + 45_000);
+        if (combined) {
+          for (const line of combined.split('\n')) {
+            if (line.trim()) this.emitSystemLog(server.id, `[RCON] ${line.trimEnd()}`);
+          }
+        }
+        this.emitSystemLog(
+          server.id,
+          `[McServerDashboard] RCON is not accepting connections on ${host}:${port}. Restart the server (or recreate the container in Server Config) to re-enable RCON and direct console input.`
+        );
+        return combined;
+      }
+
+      if (result.exitCode === 0) {
+        this.rconBackoffUntil.delete(server.id);
+      }
+
+      if (!this.stoppingServers.has(server.id)) {
+        if (combined) {
+          for (const line of combined.split('\n')) {
+            if (line.trim()) {
+              this.emitSystemLog(server.id, `[RCON] ${line.trimEnd()}`);
+            }
+          }
+        } else if (result.timedOut) {
+          this.emitSystemLog(server.id, '[McServerDashboard] Command timed out waiting for RCON response (server may be overloaded).');
+        }
+      }
+      return combined;
+    } finally {
+      if (!silent) {
+        this.rconCommandInFlight.delete(server.id);
+      }
     }
-    return clean;
   }
 
   private async getCachedDiskMb(server: ServerRecord): Promise<number> {
