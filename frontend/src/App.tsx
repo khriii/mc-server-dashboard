@@ -13,6 +13,7 @@ import {
   Settings,
   Sliders,
   Terminal,
+  Users,
   X,
 } from 'lucide-react';
 import {useCallback, useEffect, useRef, useState} from 'react';
@@ -24,6 +25,7 @@ import {ConsoleView} from './components/ConsoleView';
 import {CreateServerWizard} from './components/CreateServerWizard';
 import {DashboardView} from './components/DashboardView';
 import {FileManagerView} from './components/FileManagerView';
+import {PlayersView} from './components/PlayersView';
 import {ServerConfigView} from './components/ServerConfigView';
 import {formatServerTypeLabel, ServerTypeIcon} from './components/ServerTypeIcon';
 import {SettingsView} from './components/SettingsView';
@@ -42,6 +44,7 @@ const NAV_SECTIONS: Array<{
     items: [
       {id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard},
       {id: 'console', label: 'Console', icon: Terminal},
+      {id: 'players', label: 'Players', icon: Users},
     ],
   },
   {
@@ -225,6 +228,8 @@ export function App() {
   const canPowerServer = hasPermission(user, 'servers.power');
   const canViewConsole = hasPermission(user, 'console.view');
   const canCommandConsole = hasPermission(user, 'console.command');
+  const canViewPlayers = hasPermission(user, 'players.view');
+  const canManagePlayers = hasPermission(user, 'players.manage');
   const canViewFiles = hasPermission(user, 'files.view');
   const canWriteFiles = hasPermission(user, 'files.write');
   const canDeleteFiles = hasPermission(user, 'files.delete');
@@ -246,6 +251,8 @@ export function App() {
           return true;
         case 'console':
           return hasPermission(user, 'console.view');
+        case 'players':
+          return hasPermission(user, 'players.view');
         case 'files':
           return hasPermission(user, 'files.view') || hasPermission(user, 'sftp.view');
         case 'config':
@@ -658,6 +665,13 @@ export function App() {
                 canCommand={canCommandConsole}
                 canPower={canPowerServer}
                 onLifecycle={executeLifecycle}
+              />
+            )}
+
+            {activePage === 'players' && canViewPlayers && (
+              <PlayersView
+                server={selectedServer}
+                canManage={canManagePlayers}
               />
             )}
 

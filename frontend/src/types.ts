@@ -1,7 +1,7 @@
 export type ServerType = 'PAPER' | 'VANILLA' | 'FABRIC' | 'FORGE' | 'NEOFORGE';
 export type ServerStatus = 'online' | 'starting' | 'stopping' | 'offline' | 'error';
 export type UserRole = 'admin' | 'user';
-export type NavPage = 'dashboard' | 'console' | 'files' | 'config' | 'backups' | 'settings';
+export type NavPage = 'dashboard' | 'console' | 'players' | 'files' | 'config' | 'backups' | 'settings';
 
 export type PermissionKey =
   | 'servers.create'
@@ -11,6 +11,8 @@ export type PermissionKey =
   | 'servers.resources'
   | 'console.view'
   | 'console.command'
+  | 'players.view'
+  | 'players.manage'
   | 'files.view'
   | 'files.write'
   | 'files.delete'
@@ -167,5 +169,52 @@ export interface BackupSettings {
   excludeLogs: boolean;
   saveBeforeBackup: boolean;
   lastBackupAt: string | null;
+  updatedAt: string;
+}
+
+export type PlayerTab = 'online' | 'all' | 'ops' | 'banned' | 'whitelist';
+
+export type PlayerActionType =
+  | 'op'
+  | 'deop'
+  | 'kick'
+  | 'ban'
+  | 'pardon'
+  | 'whitelist-add'
+  | 'whitelist-remove';
+
+export interface PlayerEntry {
+  name: string;
+  uuid: string | null;
+  online: boolean;
+  isOp: boolean;
+  opLevel: number | null;
+  isBanned: boolean;
+  banReason: string | null;
+  bannedAt: string | null;
+  banExpires: string | null;
+  isWhitelisted: boolean;
+  lastSeen: string | null;
+}
+
+export interface PlayersResponse {
+  serverOnline: boolean;
+  rconAvailable: boolean;
+  whitelistEnabled: boolean;
+  maxPlayers: number;
+  counts: {
+    online: number;
+    all: number;
+    ops: number;
+    banned: number;
+    whitelist: number;
+  };
+  tab: PlayerTab;
+  search: string;
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  players: PlayerEntry[];
   updatedAt: string;
 }

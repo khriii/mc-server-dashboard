@@ -47,6 +47,13 @@ import {
   inspectModpackZip,
   listDirectory,
 } from '../services/files.js';
+import {
+  buildPlayerCommand,
+  getServerPlayers,
+  PLAYER_ACTION_SCHEMA,
+  PLAYER_TABS,
+  type PlayerTab,
+} from '../services/players.js';
 import {checkPortAvailability, findNextFreePort} from '../services/ports.js';
 import {buildHostResources, type ContainerRuntime} from '../services/runtime.js';
 import {getSftpConnectionInfo, regenerateSftpPassword, syncSftpUsersFile} from '../services/sftp.js';
@@ -915,6 +922,81 @@ export function createApiRouter(
     const tail = Math.min(500, Math.max(20, Number.parseInt(String(req.query.tail || '150'), 10) || 150));
     const logs = await runtime.getRecentLogs(server, tail);
     res.json({logs});
+  });
+
+  /* ---- PLAYERS MANAGEMENT ---- */
+  router.get('/servers/:id/players', requirePermission('players.view'), async (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    try {
+      const rawTab = typeof req.query.tab === 'string' ? req.query.tab : 'online';
+      const tab: PlayerTab = (PLAYER_TABS as readonly string[]).includes(rawTab)
+        ? (rawTab as PlayerTab)
+        : 'online';
+      const search = typeof req.query.search === 'string' ? req.query.search : '';
+      const page = Number.parseInt(String(req.query.page || '1'), 10) || 1;
+      const pageSize = Number.parseInt(String(req.query.pageSize || '10'), 10) || 10;
+      const payload = await getServerPlayers(server, runtime, {tab, search, page, pageSize});
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({error: (err as Error).message});
+    }
+  });
+
+  router.post('/servers/:id/players/action', requirePermission('players.manage'), async (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    const parsed = PLAYER_ACTION_SCHEMA.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: parsed.error.issues[0]?.message || 'Invalid player action request.'});
+      return;
+    }
+    const {action, username, reason} = parsed.data;
+    try {
+      const metrics = await runtime.getServerMetrics(server);
+      if (metrics.status !== 'online') {
+        res.status(400).json({error: 'Server must be online to run player moderation actions.'});
+        return;
+      }
+      const command = buildPlayerCommand(action, username, reason);
+      const output = await runtime.executeCommand(server, command, false);
+      // Give Minecraft a brief window to flush ops.json / banned-players.json / whitelist.json to disk
+      await new Promise((r) => setTimeout(r, 350));
+      const usedFallback = /directly to server console/i.test(output);
+      res.json({
+        ok: true,
+        action,
+        username,
+        output,
+        usedFallback,
+      });
+    } catch (err) {
+      res.status(400).json({error: (err as Error).message});
+    }
+  });
+
+  router.post('/servers/:id/players/whitelist-mode', requirePermission('players.manage'), async (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    const schema = z.object({enabled: z.boolean()});
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({error: 'Invalid whitelist mode value.'});
+      return;
+    }
+    try {
+      const metrics = await runtime.getServerMetrics(server);
+      if (metrics.status !== 'online') {
+        res.status(400).json({error: 'Server must be online to toggle whitelist mode.'});
+        return;
+      }
+      const cmd = parsed.data.enabled ? 'whitelist on' : 'whitelist off';
+      const output = await runtime.executeCommand(server, cmd, false);
+      await new Promise((r) => setTimeout(r, 300));
+      res.json({ok: true, whitelistEnabled: parsed.data.enabled, output});
+    } catch (err) {
+      res.status(400).json({error: (err as Error).message});
+    }
   });
 
   /* ---- SERVER CONFIG (server.properties) ---- */

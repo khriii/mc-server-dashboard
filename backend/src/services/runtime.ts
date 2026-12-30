@@ -1182,10 +1182,47 @@ export class DockerRuntime implements ContainerRuntime {
  * OPT-IN DEMO RUNTIME (activated ONLY when DEMO_MODE=true)
  * Uses real filesystem directories + SQLite metadata for Docker-less previewing
  * ============================================================================ */
+const DEMO_PLAYER_POOL = [
+  'AlexBuilder',
+  'SteveMiner',
+  'ElenaCraft',
+  'MarcoRedstone',
+  'LucaPvP',
+  'GiuliaBuild',
+  'MatteoTech',
+  'SofiaFarm',
+  'DavideNether',
+  'ChiaraEnd',
+  'FedeModded',
+  'SaraAlch',
+  'NicoChunk',
+  'ValeLoot',
+];
+
+function demoUuid(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
+  }
+  const hex = Math.abs(hash).toString(16).padStart(8, '0');
+  return `${hex}-0000-4000-8000-${hex}0000`;
+}
+
+function readDemoJson<T>(filePath: string): T[] {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 interface DemoState {
   status: ServerStatus;
   startedAt: number | null;
   playersOnline: number;
+  onlinePlayers: string[];
   baseCpu: number;
   logs: LogLine[];
   diskBytes: number;
@@ -1232,6 +1269,7 @@ export class DemoRuntime implements ContainerRuntime {
         status: 'offline',
         startedAt: null,
         playersOnline: 0,
+        onlinePlayers: [],
         baseCpu: 8 + Math.random() * 14,
         logs: [
           parseLogLine(`[${formatTimeNow()}] [McServerDashboard/INFO]: Container ${server.containerName} initialized (${server.type} ${server.version}, ${server.javaLabel}).`, ++this.logSeq),
@@ -1342,7 +1380,8 @@ export class DemoRuntime implements ContainerRuntime {
       this.pushLog(server, `[${formatTimeNow()}] [Server thread/INFO]: Starting remote control listener on 0.0.0.0:25575`);
       state.status = 'online';
       state.startedAt = Date.now();
-      state.playersOnline = Math.floor(Math.random() * 5);
+      state.onlinePlayers = DEMO_PLAYER_POOL.slice(0, 12);
+      state.playersOnline = state.onlinePlayers.length;
       this.pushLog(server, `[${formatTimeNow()}] [Server thread/INFO]: Done (2.41s)! For help, type "help"`);
       this.emitter.emit('status', server.id, 'online');
     }, 1200);
@@ -1358,6 +1397,7 @@ export class DemoRuntime implements ContainerRuntime {
     await new Promise((r) => setTimeout(r, 450));
     state.status = 'offline';
     state.startedAt = null;
+    state.onlinePlayers = [];
     state.playersOnline = 0;
     this.pushLog(server, `[${formatTimeNow()}] [Server thread/INFO]: ThreadedAnvilChunkStorage: All dimensions are saved`);
     this.emitter.emit('status', server.id, 'offline');
@@ -1368,6 +1408,7 @@ export class DemoRuntime implements ContainerRuntime {
     this.pushLog(server, `[${formatTimeNow()}] [McServerDashboard/WARN]: Sending SIGKILL to ${server.containerName}`);
     state.status = 'offline';
     state.startedAt = null;
+    state.onlinePlayers = [];
     state.playersOnline = 0;
     this.emitter.emit('status', server.id, 'offline');
   }
@@ -1381,32 +1422,111 @@ export class DemoRuntime implements ContainerRuntime {
     this.states.delete(server.id);
   }
 
-  async executeCommand(server: ServerRecord, command: string): Promise<string> {
+  async executeCommand(server: ServerRecord, command: string, silent = false): Promise<string> {
     const state = this.getState(server);
     if (state.status !== 'online') {
       throw new Error('Server must be online to run console commands.');
     }
-    this.pushLog(server, `[${formatTimeNow()}] [RCON/INFO]: > /${command}`);
-    const lower = command.toLowerCase();
-    let response = `Executed command: ${command}`;
+    if (!silent) {
+      this.pushLog(server, `[${formatTimeNow()}] [RCON/INFO]: > /${command}`);
+    }
+    const trimmed = command.trim();
+    const lower = trimmed.toLowerCase();
+    const parts = trimmed.split(/\s+/);
+    let response = `Executed command: ${trimmed}`;
+
     if (lower === 'list') {
-      const names = ['AlexBuilder', 'SteveMiner', 'ElenaCraft', 'MarcoRedstone'].slice(0, state.playersOnline);
-      response = `There are ${state.playersOnline} of a max of ${getMaxPlayersFromProperties(server.dataDir)} players online: ${names.join(', ')}`;
+      const names = state.onlinePlayers;
+      response = `There are ${names.length} of a max of ${getMaxPlayersFromProperties(server.dataDir)} players online: ${names.join(', ')}`;
+    } else if (lower.startsWith('op ') && parts[1]) {
+      const name = parts[1];
+      const opsPath = path.join(server.dataDir, 'ops.json');
+      const ops = readDemoJson<{uuid: string; name: string; level: number; bypassesPlayerLimit: boolean}>(opsPath);
+      if (!ops.some((o) => o.name.toLowerCase() === name.toLowerCase())) {
+        ops.push({uuid: demoUuid(name), name, level: 4, bypassesPlayerLimit: false});
+        fs.writeFileSync(opsPath, JSON.stringify(ops, null, 2) + '\n', 'utf8');
+      }
+      response = `Made ${name} a server operator`;
+    } else if (lower.startsWith('deop ') && parts[1]) {
+      const name = parts[1];
+      const opsPath = path.join(server.dataDir, 'ops.json');
+      const ops = readDemoJson<{uuid: string; name: string; level: number; bypassesPlayerLimit: boolean}>(opsPath);
+      const next = ops.filter((o) => o.name.toLowerCase() !== name.toLowerCase());
+      fs.writeFileSync(opsPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+      response = `Made ${name} no longer a server operator`;
+    } else if (lower.startsWith('kick ') && parts[1]) {
+      const name = parts[1];
+      const reason = parts.slice(2).join(' ').trim();
+      state.onlinePlayers = state.onlinePlayers.filter((p) => p.toLowerCase() !== name.toLowerCase());
+      state.playersOnline = state.onlinePlayers.length;
+      response = reason ? `Kicked ${name}: ${reason}` : `Kicked ${name}`;
+    } else if (lower.startsWith('ban ') && parts[1]) {
+      const name = parts[1];
+      const reason = parts.slice(2).join(' ').trim() || 'Banned by an operator.';
+      const banPath = path.join(server.dataDir, 'banned-players.json');
+      const bans = readDemoJson<{uuid: string; name: string; created: string; source: string; expires: string; reason: string}>(banPath);
+      if (!bans.some((b) => b.name.toLowerCase() === name.toLowerCase())) {
+        bans.push({
+          uuid: demoUuid(name),
+          name,
+          created: new Date().toISOString(),
+          source: 'Server',
+          expires: 'forever',
+          reason,
+        });
+        fs.writeFileSync(banPath, JSON.stringify(bans, null, 2) + '\n', 'utf8');
+      }
+      state.onlinePlayers = state.onlinePlayers.filter((p) => p.toLowerCase() !== name.toLowerCase());
+      state.playersOnline = state.onlinePlayers.length;
+      response = `Banned ${name}: ${reason}`;
+    } else if (lower.startsWith('pardon ') && parts[1]) {
+      const name = parts[1];
+      const banPath = path.join(server.dataDir, 'banned-players.json');
+      const bans = readDemoJson<{uuid: string; name: string}>(banPath);
+      const next = bans.filter((b) => b.name.toLowerCase() !== name.toLowerCase());
+      fs.writeFileSync(banPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+      response = `Unbanned ${name}`;
+    } else if (lower.startsWith('whitelist add ') && parts[2]) {
+      const name = parts[2];
+      const wlPath = path.join(server.dataDir, 'whitelist.json');
+      const wl = readDemoJson<{uuid: string; name: string}>(wlPath);
+      if (!wl.some((w) => w.name.toLowerCase() === name.toLowerCase())) {
+        wl.push({uuid: demoUuid(name), name});
+        fs.writeFileSync(wlPath, JSON.stringify(wl, null, 2) + '\n', 'utf8');
+      }
+      response = `Added ${name} to the whitelist`;
+    } else if (lower.startsWith('whitelist remove ') && parts[2]) {
+      const name = parts[2];
+      const wlPath = path.join(server.dataDir, 'whitelist.json');
+      const wl = readDemoJson<{uuid: string; name: string}>(wlPath);
+      const next = wl.filter((w) => w.name.toLowerCase() !== name.toLowerCase());
+      fs.writeFileSync(wlPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+      response = `Removed ${name} from the whitelist`;
+    } else if (lower === 'whitelist on' || lower === 'whitelist off') {
+      const enabled = lower === 'whitelist on';
+      const propsPath = path.join(server.dataDir, 'server.properties');
+      if (fs.existsSync(propsPath)) {
+        const raw = fs.readFileSync(propsPath, 'utf8');
+        fs.writeFileSync(propsPath, updateProperties(raw, {'white-list': enabled}), 'utf8');
+      }
+      response = enabled ? 'Whitelist is now turned on' : 'Whitelist is now turned off';
     } else if (lower === 'tps') {
       response = 'TPS from last 1m, 5m, 15m: 20.0, 19.98, 20.0';
     } else if (lower.startsWith('time set ')) {
-      response = `Set the time to ${command.slice(9)}`;
+      response = `Set the time to ${trimmed.slice(9)}`;
     } else if (lower.startsWith('weather ')) {
-      response = `Set the weather to ${command.slice(8)}`;
+      response = `Set the weather to ${trimmed.slice(8)}`;
     } else if (lower === 'save-all') {
       response = 'Saved the game';
     } else if (lower.startsWith('say ')) {
-      response = `[Server] ${command.slice(4)}`;
+      response = `[Server] ${trimmed.slice(4)}`;
     } else if (lower === 'stop') {
       setTimeout(() => void this.stopServer(server), 100);
       response = 'Stopping the server';
     }
-    this.pushLog(server, `[${formatTimeNow()}] [Server thread/INFO]: ${response}`);
+    if (!silent) {
+      this.pushLog(server, `[${formatTimeNow()}] [Server thread/INFO]: ${response}`);
+    }
     return response;
   }
 
